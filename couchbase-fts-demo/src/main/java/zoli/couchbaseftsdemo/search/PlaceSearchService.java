@@ -18,6 +18,7 @@ import com.couchbase.client.java.query.QueryResult;
 
 import zoli.couchbaseftsdemo.place.Address;
 import zoli.couchbaseftsdemo.place.GeoPoint;
+import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
 
 /**
  * Builds a single N1QL statement that combines both FTS indexes and the plain
@@ -142,10 +143,10 @@ public class PlaceSearchService {
         boolean hasCategory = criteria.category() != null && !criteria.category().isBlank();
         boolean hasRating = criteria.minRating() != null || criteria.maxRating() != null;
         if (hasCategory) {
-            return List.of("idx_places_category_rating");
+            return List.of(CouchbaseProvisioner.CATEGORY_RATING_INDEX);
         }
         if (hasRating) {
-            return List.of("idx_places_rating");
+            return List.of(CouchbaseProvisioner.RATING_INDEX);
         }
         return List.of("#primary");
     }

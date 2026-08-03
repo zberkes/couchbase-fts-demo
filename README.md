@@ -7,14 +7,22 @@ and exposes a search API which drives **both FTS indexes from inside N1QL** via 
 ```
 .
 ├── docker-compose.yml          couchbase server + one-shot init container
-├── docker/
-│   ├── init-cluster.sh         cluster/bucket/scope/collection + GSI + FTS indexes (idempotent)
-│   └── fts/
-│       ├── places_text_idx.json   FTS index over the text fields
-│       └── places_geo_idx.json    FTS index over the geopoint
-├── .env                        credentials + bucket/scope/collection names
+├── docker/init-cluster.sh      cluster + bucket + scope/collection only (idempotent)
+├── .env                        credentials + bucket/scope/collection names (gitignored)
 └── couchbase-fts-demo/         Spring Boot 4.1 app (Java 25, Gradle Kotlin DSL)
+    └── src/main/resources/couchbase/fts/
+        ├── places_text_idx.json   FTS index over the text fields
+        └── places_geo_idx.json    FTS index over the geopoint
 ```
+
+The split is deliberate: the script only gets the cluster as far as an **empty
+collection**. Indexes and data belong to the application, so pointing the app at any
+prepared bucket brings it to a working state.
+
+## Requirements
+
+Docker, and a **JDK 25** installation — the Gradle toolchain requires it and
+auto-provisioning is not configured, so the build fails outright without one.
 
 ## Quick start
 
@@ -23,10 +31,19 @@ docker compose up -d          # server + init; init exits 0 when done
 cd couchbase-fts-demo && ./gradlew bootRun
 ```
 
-The app seeds up to `app.seed.target-count` (20 000) documents on startup and skips the
-work when they are already there. Web console: <http://localhost:8091> (`admin` /
-`password123`). FTS indexing of the full 20k set takes a few minutes after seeding —
-until it finishes, searches return partial results.
+On startup the app creates any missing GSI and FTS index (`CouchbaseProvisioner`) and
+then tops the collection up to `app.seed.target-count` (20 000) documents
+(`PlaceDataSeeder`). Both are idempotent: from an empty bucket the first run takes ~20 s,
+a restart ~0.2 s. Turn either off with `app.provision.enabled` / `app.seed.enabled`.
+
+Web console: <http://localhost:8091> (`admin` / `password123`).
+
+**FTS indexing of the 20k documents takes a few more minutes after seeding returns.**
+Until it finishes, searches return partial results — and for a short moment right after
+the document count reaches 20 000, `SEARCH_SCORE()` can still come back missing for some
+rows while the index settles. Check
+`curl -u admin:password123 localhost:8094/api/index/places_text_idx/count` before
+concluding anything is wrong.
 
 ## Data model
 
@@ -155,10 +172,14 @@ demo is meant to show.
 
 ## Configuration
 
-`.env` drives Docker; `couchbase-fts-demo/src/main/resources/application.yaml` drives the
-app (`spring.couchbase.*`, `spring.data.couchbase.*`, `app.seed.*`, `app.search.*`). The
-keyspace and index names in `app.search` are interpolated into the statement and are
-validated against `[A-Za-z0-9_.\-%]+` at startup.
+`.env` drives Docker (gitignored — `docker-compose.yml` falls back to the same values, so
+a fresh clone works without it; copy `.env.example` to override).
+`couchbase-fts-demo/src/main/resources/application.yaml` drives the app
+(`spring.couchbase.*`, `spring.data.couchbase.*`, `app.provision.*`, `app.seed.*`,
+`app.search.*`). The keyspace and index names in `app.search` are interpolated into the
+statement and are validated against `[A-Za-z0-9_.\-%]+` at startup. The FTS definitions
+are authored against one keyspace and retargeted to the configured bucket/scope/collection
+when they are created.
 
 To watch the generated N1QL:
 

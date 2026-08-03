@@ -6,8 +6,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
+import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
 import zoli.couchbaseftsdemo.place.Place;
 import zoli.couchbaseftsdemo.place.PlaceGenerator;
 import zoli.couchbaseftsdemo.place.PlaceRepository;
@@ -18,6 +20,7 @@ import zoli.couchbaseftsdemo.place.PlaceRepository;
  * creates as many documents as are missing.
  */
 @Component
+@Order(CouchbaseProvisioner.ORDER + 1)
 public class PlaceDataSeeder implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(PlaceDataSeeder.class);

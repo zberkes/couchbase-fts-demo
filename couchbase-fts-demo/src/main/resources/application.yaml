@@ -11,6 +11,9 @@ spring:
       scope-name: ${COUCHBASE_SCOPE:app}
 
 app:
+  provision:
+    # Creates the GSI and FTS indexes at startup if they are missing.
+    enabled: true
   seed:
     enabled: true
     target-count: 20000

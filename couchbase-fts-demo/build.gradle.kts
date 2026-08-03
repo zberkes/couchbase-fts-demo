@@ -8,6 +8,9 @@ group = "zoli"
 version = "0.0.1-SNAPSHOT"
 description = "couchbase-fts-demo"
 
+// Requires a JDK 25 installation. Auto-provisioning is deliberately not configured, so
+// without one the build fails with "Cannot find a Java installation ... languageVersion=25".
+// Point Gradle at it via JAVA_HOME, org.gradle.java.home, or -Porg.gradle.java.installations.paths.
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(25)

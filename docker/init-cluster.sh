@@ -1,38 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Brings a fresh Couchbase node up to "empty collection ready to use": cluster, bucket,
+# scope, collection. Indexes and data are the application's job - see CouchbaseProvisioner
+# and PlaceDataSeeder - so that starting the app against any prepared bucket is enough.
+# Every step is idempotent; re-running this is safe.
+
 HOST="${COUCHBASE_HOST:-couchbase}"
 USER="${COUCHBASE_ADMINISTRATOR_USERNAME}"
 PASS="${COUCHBASE_ADMINISTRATOR_PASSWORD}"
 BUCKET="${COUCHBASE_BUCKET}"
 SCOPE="${COUCHBASE_SCOPE}"
 COLLECTION="${COUCHBASE_COLLECTION}"
-FTS_DIR="${FTS_DIR:-/init/fts}"
 
 CLUSTER="${HOST}:8091"
-QUERY_URL="http://${HOST}:8093/query/service"
-FTS_URL="http://${HOST}:8094/api/index"
-
-# Runs a N1QL statement, echoing the server's status. Retries while the query or
-# index service is still coming up (they lag behind the cluster being "healthy").
-run_query() {
-  local statement="$1"
-  local label="$2"
-  local response
-  for attempt in $(seq 1 20); do
-    response=$(curl -s -u "${USER}:${PASS}" -X POST "${QUERY_URL}" \
-      --data-urlencode "statement=${statement}" || true)
-    if echo "${response}" | grep -q '"status": "success"'; then
-      echo "  ${label}: ok"
-      return 0
-    fi
-    echo "  ${label}: not ready (attempt ${attempt}/20), retrying..."
-    sleep 3
-  done
-  echo "  ${label}: FAILED after 20 attempts"
-  echo "  last response: ${response}"
-  return 1
-}
 
 until curl -s -o /dev/null "http://${HOST}:8091/pools"; do
   echo "Waiting for Couchbase to accept connections..."
@@ -99,31 +80,4 @@ ensure "collection ${SCOPE}.${COLLECTION}" couchbase-cli collection-manage \
   --cluster "${CLUSTER}" --username "${USER}" --password "${PASS}" \
   --bucket "${BUCKET}" --create-collection "${SCOPE}.${COLLECTION}"
 
-KEYSPACE="\`${BUCKET}\`.\`${SCOPE}\`.\`${COLLECTION}\`"
-
-echo "Creating GSI indexes..."
-run_query "CREATE PRIMARY INDEX IF NOT EXISTS ON ${KEYSPACE}" "primary index"
-# Supports the N1QL-side filtering of the search API (category equality + rating range).
-run_query "CREATE INDEX IF NOT EXISTS idx_places_category_rating ON ${KEYSPACE}(category, rating)" "idx_places_category_rating"
-# rating is the *second* column above, so a rating-only filter cannot use that index and
-# would fall back to a full primary scan (measured: 214ms vs 8ms). Hence a leading-rating one.
-run_query "CREATE INDEX IF NOT EXISTS idx_places_rating ON ${KEYSPACE}(rating)" "idx_places_rating"
-
-echo "Creating FTS indexes..."
-for def in "${FTS_DIR}"/*.json; do
-  [ -e "${def}" ] || { echo "  no FTS definitions found in ${FTS_DIR}"; break; }
-  name=$(basename "${def}" .json)
-  if curl -sf -u "${USER}:${PASS}" "${FTS_URL}/${name}" > /dev/null 2>&1; then
-    echo "  ${name}: already exists, skipping"
-    continue
-  fi
-  response=$(curl -s -u "${USER}:${PASS}" -X PUT "${FTS_URL}/${name}" \
-    -H "Content-Type: application/json" -d @"${def}")
-  if echo "${response}" | grep -q '"status":"ok"'; then
-    echo "  ${name}: created"
-  else
-    echo "  ${name}: FAILED -> ${response}"
-  fi
-done
-
-echo "Couchbase initialization complete."
+echo "Couchbase is ready. Start the application to create indexes and seed data."

@@ -38,27 +38,39 @@ curl -s -u admin:password123 -X POST http://localhost:8093/query/service \
 curl -s -u admin:password123 http://localhost:8094/api/index/places_text_idx/count
 ```
 
+Requires a **JDK 25**; the toolchain has no auto-provisioning, so the build fails without one.
+
 ## Timing expectations
 
-Seeding 20k documents takes seconds, but **FTS indexing them takes ~6 minutes** afterwards.
+Seeding 20k documents takes seconds, but **FTS indexing them takes ~3-6 minutes** afterwards.
 Searches return partial results until `…/api/index/<name>/count` reaches 20000 — do not
-conclude a query is broken before checking that. A full `down -v` → working state cycle is
-~10 minutes, so prefer re-running `couchbase-init` over wiping the volume.
+conclude a query is broken before checking that. Even once it does, give it a moment:
+immediately after the count settles, `SEARCH_SCORE()` was observed missing on ~6 of 10 rows
+for one query, and consistently populated on every rerun seconds later. Re-measure before
+treating a score anomaly as a bug. A full `down -v` → working state cycle is ~10 minutes, so
+prefer re-running `couchbase-init` over wiping the volume.
 
 ## Architecture
 
-`docker/init-cluster.sh` is the single source of truth for cluster topology: it creates the
-cluster, bucket, `app.documents` scope/collection, the GSI indexes, and the FTS indexes from
-`docker/fts/*.json`. Every step is idempotent and re-runnable. New index → add it there, not
-just to a live cluster, or a fresh clone will not have it.
+`docker/init-cluster.sh` stops at an **empty collection**: cluster, bucket, scope,
+collection. Indexes and data are the application's job, so the app can bring any prepared
+bucket to a working state on its own.
 
-The app splits into three packages under `zoli.couchbaseftsdemo`:
+The app splits into four packages under `zoli.couchbaseftsdemo`:
+
+- `provision` — `CouchbaseProvisioner` (`@Order(0)`) creates missing GSI indexes via
+  `CREATE INDEX IF NOT EXISTS` and missing FTS indexes from
+  `src/main/resources/couchbase/fts/*.json`, retargeting `sourceName` and the single
+  `types` key onto the configured keyspace. **New index → add it here** (a JSON file, or a
+  statement in `ensureGsiIndexes`), not to a live cluster, or a fresh clone will lack it.
+  GSI names live here as constants and are imported by `PlaceSearchService`.
 
 - `place` — the `Place` entity (`@Document` + `@Scope("app")` + `@Collection("documents")`),
   plus `PlaceGenerator`, which scatters locations ±0.15° around 20 real city centres so geo
   queries cluster meaningfully instead of returning uniform noise.
-- `seed` — `PlaceDataSeeder`, an `ApplicationRunner` that tops the collection up to
-  `app.seed.target-count` and skips when it is already there.
+- `seed` — `PlaceDataSeeder` (`@Order(1)`, after the provisioner because counting documents
+  needs an index) tops the collection up to `app.seed.target-count`, skipping when already
+  full.
 - `search` — `PlaceSearchService` builds one N1QL statement combining both FTS indexes and
   the N1QL predicates. This is where the non-obvious behaviour lives.
 

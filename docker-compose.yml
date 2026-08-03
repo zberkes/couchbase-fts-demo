@@ -26,7 +26,6 @@ services:
     entrypoint: ["/bin/bash", "/init/init-cluster.sh"]
     volumes:
       - ./docker/init-cluster.sh:/init/init-cluster.sh:ro
-      - ./docker/fts:/init/fts:ro
     environment:
       COUCHBASE_HOST: couchbase
       COUCHBASE_ADMINISTRATOR_USERNAME: ${COUCHBASE_ADMINISTRATOR_USERNAME:-admin}
