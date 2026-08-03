@@ -1,0 +1,167 @@
+# Couchbase FTS + N1QL demo
+
+A local Couchbase Server (Docker) plus a Spring Boot client that seeds ~20k documents
+and exposes a search API which drives **both FTS indexes from inside N1QL** via the
+`SEARCH()` function, while filtering on `category` / `rating` with plain N1QL.
+
+```
+.
+├── docker-compose.yml          couchbase server + one-shot init container
+├── docker/
+│   ├── init-cluster.sh         cluster/bucket/scope/collection + GSI + FTS indexes (idempotent)
+│   └── fts/
+│       ├── places_text_idx.json   FTS index over the text fields
+│       └── places_geo_idx.json    FTS index over the geopoint
+├── .env                        credentials + bucket/scope/collection names
+└── couchbase-fts-demo/         Spring Boot 4.1 app (Java 25, Gradle Kotlin DSL)
+```
+
+## Quick start
+
+```bash
+docker compose up -d          # server + init; init exits 0 when done
+cd couchbase-fts-demo && ./gradlew bootRun
+```
+
+The app seeds up to `app.seed.target-count` (20 000) documents on startup and skips the
+work when they are already there. Web console: <http://localhost:8091> (`admin` /
+`password123`). FTS indexing of the full 20k set takes a few minutes after seeding —
+until it finishes, searches return partial results.
+
+## Data model
+
+`Place` (`demo`.`app`.`documents`), ~5.3 KB per document:
+
+| field | type | used for |
+| --- | --- | --- |
+| `name`, `category`, `description` | text | full text search |
+| `tags` | string array | full text search (keyword analyzer) |
+| `address` | `{street, city, region, postalCode, country}` | full text search |
+| `reviews[]` | `{author, rating, comment}` | full text search |
+| `location` | `{lon, lat}` | **FTS geopoint** |
+| `rating`, `reviewCount`, `phone`, `website`, `createdAt` | scalars | N1QL filters |
+
+Locations are scattered ±0.15° around 20 real city centres, so geo queries return
+meaningful clusters rather than uniform noise.
+
+## Indexes
+
+| index | type | contents |
+| --- | --- | --- |
+| `places_text_idx` | FTS | name, category, description, tags, address.\*, reviews.\* — all `include_in_all`, so an unqualified query searches every field |
+| `places_geo_idx` | FTS | `location` as `geopoint` |
+| `idx_places_category_rating` | GSI | `(category, rating)` |
+| `idx_places_rating` | GSI | `(rating)` — see note 4 |
+| `#primary` | GSI | primary |
+
+## REST API
+
+### `GET /api/places/search`
+
+| param | default | notes |
+| --- | --- | --- |
+| `q` | – | free text; runs against `places_text_idx` |
+| `matchAll` | `false` | `true` = all terms must match (AND) |
+| `category` | – | exact match, N1QL |
+| `minRating`, `maxRating` | – | range, N1QL |
+| `lat`, `lon` | – | must be given together; runs against `places_geo_idx` |
+| `distance` | `10km` | `mm cm in yd ft m km mi`, e.g. `500m`, `2.5km` |
+| `sort` | `score` | `score` \| `rating` \| `name`; falls back to `rating` without `q` |
+| `limit` | `20` | capped at 100 |
+| `offset` | `0` | |
+| `explain` | `false` | also run `EXPLAIN` and return the scan operators actually chosen |
+
+Returns `count`, `limit`, `offset`, `tookMillis`, `expectedIndexes`, `results[]`, and
+`plan` when `explain=true`. `score` is only populated when `q` was given. Bulky fields
+(`description`, `reviews`) are omitted from search results.
+
+`expectedIndexes` is derived from the predicates, not measured — it has been checked
+against `plan` for every filter combination, but `explain=true` is the ground truth:
+
+```bash
+curl 'localhost:8080/api/places/search?minRating=4.5&explain=true' | jq '.expectedIndexes, .plan'
+# ["idx_places_rating"]
+# ["IndexScan3(idx_places_rating)"]
+```
+
+### `GET /api/places/{id}`
+
+The full stored document, `404` if unknown.
+
+### Examples
+
+```bash
+# free text across every indexed field
+curl 'localhost:8080/api/places/search?q=bakery%20coffee&limit=5'
+
+# everything at once: text (FTS) + radius (FTS) + category & rating (N1QL)
+curl 'localhost:8080/api/places/search?q=market&lat=47.4979&lon=19.0402&distance=30km&category=Farmers%20Market&minRating=3.5'
+
+# no search at all -> served by the GSI
+curl 'localhost:8080/api/places/search?category=Museum&minRating=4.5&sort=rating'
+```
+
+## Query-planner notes
+
+Four non-obvious things, all measured on this dataset. The first three are handled in
+`PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
+
+**1. A parameterised geo query silently disables the geo index.** The planner reads the
+FTS query object at plan time to decide whether the geo index applies. Passed as a named
+parameter it cannot, so it falls back to `PrimaryScan3` over all 20k documents — and no
+`USE INDEX` hint overrides that. Inlining the geo query object took a 2 km search from
+**777 ms to 6 ms**. It is inlined from range-checked finite doubles and a regex-validated
+distance, so nothing user-controlled reaches the statement text. The *text* query stays a
+bound parameter: it is arbitrary user input, and it gets pushed down correctly anyway.
+
+**2. A parameterised `LIMIT` is never pushed into the FTS scan.** The search service then
+returns every match and the query service fetches and sorts all of them before throwing
+the tail away: **359 ms vs 19 ms** for a 992-hit term. `LIMIT`/`OFFSET` are therefore
+emitted as validated integer literals.
+
+**3. Letting the GSI join the intersect loses `SEARCH_SCORE()`.** With a text search plus
+a `category` filter the planner builds an `IntersectScan` over the FTS index *and*
+`idx_places_category_rating`, and every row contributed by the GSI comes back with
+`score` MISSING — 48 of 50 rows in one measurement, which quietly breaks `sort=score`.
+Pinning the scan with `USE INDEX (... USING FTS)` when a text search is present restores
+full score coverage; category/rating become post-filters. Queries *without* a text search
+are deliberately left unhinted so they can still use the GSI.
+
+**4. `rating` alone could not use the composite index.** `idx_places_category_rating` is
+`(category, rating)`, so a rating-only filter has no usable prefix and the planner went
+to `PrimaryScan3` over all 20k documents — **214 ms**, against 3–6 ms once a `category`
+predicate let it use the composite index. That is what `idx_places_rating` is for: the
+same filter is now **8 ms**. Adding it did not perturb the other plans; `category` and
+`category + rating` still take the composite index.
+
+### Rough timings (20k docs, `limit=50`, warm)
+
+| query | time |
+| --- | --- |
+| `category` (+ `rating`) | ~6 ms |
+| geo 2 km | ~7 ms |
+| `rating` only | ~8 ms |
+| text only | ~18 ms |
+| geo 25 km (~1000 matches) | ~145 ms |
+| no filters at all (primary scan + sort) | ~300 ms |
+| text + `category` + `rating` | ~350 ms |
+| text + geo (+ filters) | ~460 ms |
+
+The slower rows are inherent to this split: once N1QL post-filters an FTS result set, the
+`LIMIT` can no longer be pushed into the scan, so the engine fetches the matches it needs
+to filter. Moving `category`/`rating` into the FTS index would make a single `SEARCH()`
+handle everything and push the limit down — at the cost of the N1QL-side filtering this
+demo is meant to show.
+
+## Configuration
+
+`.env` drives Docker; `couchbase-fts-demo/src/main/resources/application.yaml` drives the
+app (`spring.couchbase.*`, `spring.data.couchbase.*`, `app.seed.*`, `app.search.*`). The
+keyspace and index names in `app.search` are interpolated into the statement and are
+validated against `[A-Za-z0-9_.\-%]+` at startup.
+
+To watch the generated N1QL:
+
+```bash
+./gradlew bootRun --args="--logging.level.zoli.couchbaseftsdemo.search=DEBUG"
+```

@@ -1,0 +1,61 @@
+{
+  "name": "places_geo_idx",
+  "type": "fulltext-index",
+  "sourceType": "gocbcore",
+  "sourceName": "demo",
+  "planParams": {
+    "maxPartitionsPerPIndex": 1024,
+    "indexPartitions": 1,
+    "numReplicas": 0
+  },
+  "sourceParams": {},
+  "params": {
+    "doc_config": {
+      "docid_prefix_delim": "",
+      "docid_regexp": "",
+      "mode": "scope.collection.type_field",
+      "type_field": "type"
+    },
+    "store": {
+      "indexType": "scorch",
+      "segmentVersion": 15
+    },
+    "mapping": {
+      "analysis": {},
+      "default_analyzer": "standard",
+      "default_datetime_parser": "dateTimeOptional",
+      "default_field": "_all",
+      "default_type": "_default",
+      "docvalues_dynamic": false,
+      "index_dynamic": false,
+      "store_dynamic": false,
+      "type_field": "_type",
+      "default_mapping": {
+        "dynamic": false,
+        "enabled": false
+      },
+      "types": {
+        "app.documents": {
+          "dynamic": false,
+          "enabled": true,
+          "properties": {
+            "location": {
+              "dynamic": false,
+              "enabled": true,
+              "fields": [
+                {
+                  "name": "location",
+                  "type": "geopoint",
+                  "index": true,
+                  "store": true,
+                  "docvalues": true,
+                  "include_in_all": false
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

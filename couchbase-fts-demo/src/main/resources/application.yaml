@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: couchbase-fts-demo
+  couchbase:
+    connection-string: couchbase://localhost
+    username: ${COUCHBASE_ADMINISTRATOR_USERNAME:admin}
+    password: ${COUCHBASE_ADMINISTRATOR_PASSWORD:password123}
+  data:
+    couchbase:
+      bucket-name: ${COUCHBASE_BUCKET:demo}
+      scope-name: ${COUCHBASE_SCOPE:app}
+
+app:
+  seed:
+    enabled: true
+    target-count: 20000
+    batch-size: 500
+  search:
+    bucket: ${COUCHBASE_BUCKET:demo}
+    scope: ${COUCHBASE_SCOPE:app}
+    collection: ${COUCHBASE_COLLECTION:documents}
+    text-index: places_text_idx
+    geo-index: places_geo_idx
+    default-limit: 20
+    max-limit: 100

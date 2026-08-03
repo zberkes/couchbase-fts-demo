@@ -1,0 +1,40 @@
+services:
+  couchbase:
+    image: couchbase/server:7.6.11
+    hostname: couchbase
+    ports:
+      - "8091-8097:8091-8097"
+      - "11207:11207"
+      - "11210:11210"
+      - "18091-18097:18091-18097"
+    volumes:
+      - couchbase-data:/opt/couchbase/var
+    healthcheck:
+      # No -f: /pools returns 401 once cluster-init has run, 200 before that -
+      # either way a response means the web server (and thus the node) is up.
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://localhost:8091/pools"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  couchbase-init:
+    image: couchbase/server:7.6.11
+    depends_on:
+      couchbase:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/init/init-cluster.sh"]
+    volumes:
+      - ./docker/init-cluster.sh:/init/init-cluster.sh:ro
+      - ./docker/fts:/init/fts:ro
+    environment:
+      COUCHBASE_HOST: couchbase
+      COUCHBASE_ADMINISTRATOR_USERNAME: ${COUCHBASE_ADMINISTRATOR_USERNAME:-admin}
+      COUCHBASE_ADMINISTRATOR_PASSWORD: ${COUCHBASE_ADMINISTRATOR_PASSWORD:-password123}
+      COUCHBASE_BUCKET: ${COUCHBASE_BUCKET:-demo}
+      COUCHBASE_SCOPE: ${COUCHBASE_SCOPE:-app}
+      COUCHBASE_COLLECTION: ${COUCHBASE_COLLECTION:-documents}
+    restart: "no"
+
+volumes:
+  couchbase-data:

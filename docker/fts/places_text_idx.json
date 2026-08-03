@@ -1,0 +1,235 @@
+{
+  "name": "places_text_idx",
+  "type": "fulltext-index",
+  "sourceType": "gocbcore",
+  "sourceName": "demo",
+  "planParams": {
+    "maxPartitionsPerPIndex": 1024,
+    "indexPartitions": 1,
+    "numReplicas": 0
+  },
+  "sourceParams": {},
+  "params": {
+    "doc_config": {
+      "docid_prefix_delim": "",
+      "docid_regexp": "",
+      "mode": "scope.collection.type_field",
+      "type_field": "type"
+    },
+    "store": {
+      "indexType": "scorch",
+      "segmentVersion": 15
+    },
+    "mapping": {
+      "analysis": {},
+      "default_analyzer": "standard",
+      "default_datetime_parser": "dateTimeOptional",
+      "default_field": "_all",
+      "default_type": "_default",
+      "docvalues_dynamic": false,
+      "index_dynamic": false,
+      "store_dynamic": false,
+      "type_field": "_type",
+      "default_mapping": {
+        "dynamic": false,
+        "enabled": false
+      },
+      "types": {
+        "app.documents": {
+          "dynamic": false,
+          "enabled": true,
+          "properties": {
+            "name": {
+              "dynamic": false,
+              "enabled": true,
+              "fields": [
+                {
+                  "name": "name",
+                  "type": "text",
+                  "analyzer": "standard",
+                  "index": true,
+                  "store": true,
+                  "docvalues": true,
+                  "include_in_all": true,
+                  "include_term_vectors": true
+                }
+              ]
+            },
+            "category": {
+              "dynamic": false,
+              "enabled": true,
+              "fields": [
+                {
+                  "name": "category",
+                  "type": "text",
+                  "analyzer": "standard",
+                  "index": true,
+                  "store": true,
+                  "docvalues": true,
+                  "include_in_all": true,
+                  "include_term_vectors": true
+                }
+              ]
+            },
+            "description": {
+              "dynamic": false,
+              "enabled": true,
+              "fields": [
+                {
+                  "name": "description",
+                  "type": "text",
+                  "analyzer": "standard",
+                  "index": true,
+                  "store": false,
+                  "docvalues": false,
+                  "include_in_all": true,
+                  "include_term_vectors": true
+                }
+              ]
+            },
+            "tags": {
+              "dynamic": false,
+              "enabled": true,
+              "fields": [
+                {
+                  "name": "tags",
+                  "type": "text",
+                  "analyzer": "keyword",
+                  "index": true,
+                  "store": true,
+                  "docvalues": true,
+                  "include_in_all": true,
+                  "include_term_vectors": true
+                }
+              ]
+            },
+            "address": {
+              "dynamic": false,
+              "enabled": true,
+              "properties": {
+                "street": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "street",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": true,
+                      "docvalues": true,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                },
+                "city": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "city",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": true,
+                      "docvalues": true,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                },
+                "region": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "region",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": true,
+                      "docvalues": true,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                },
+                "country": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "country",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": true,
+                      "docvalues": true,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                },
+                "postalCode": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "postalCode",
+                      "type": "text",
+                      "analyzer": "keyword",
+                      "index": true,
+                      "store": true,
+                      "docvalues": true,
+                      "include_in_all": true,
+                      "include_term_vectors": false
+                    }
+                  ]
+                }
+              }
+            },
+            "reviews": {
+              "dynamic": false,
+              "enabled": true,
+              "properties": {
+                "author": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "author",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": false,
+                      "docvalues": false,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                },
+                "comment": {
+                  "dynamic": false,
+                  "enabled": true,
+                  "fields": [
+                    {
+                      "name": "comment",
+                      "type": "text",
+                      "analyzer": "standard",
+                      "index": true,
+                      "store": false,
+                      "docvalues": false,
+                      "include_in_all": true,
+                      "include_term_vectors": true
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

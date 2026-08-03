@@ -1,0 +1,276 @@
+package zoli.couchbaseftsdemo.search;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import com.couchbase.client.java.Cluster;
+import com.couchbase.client.java.json.JsonArray;
+import com.couchbase.client.java.json.JsonObject;
+import com.couchbase.client.java.query.QueryOptions;
+import com.couchbase.client.java.query.QueryResult;
+
+import zoli.couchbaseftsdemo.place.Address;
+import zoli.couchbaseftsdemo.place.GeoPoint;
+
+/**
+ * Builds a single N1QL statement that combines both FTS indexes and the plain
+ * N1QL predicates:
+ * <ul>
+ * <li>free text -> {@code SEARCH()} against the text FTS index</li>
+ * <li>geo radius -> {@code SEARCH()} against the geo FTS index</li>
+ * <li>category / rating -> ordinary N1QL predicates, backed by the
+ * {@code idx_places_category_rating} GSI when no SEARCH() is present</li>
+ * </ul>
+ * Two SEARCH() calls on the same keyspace each need their own {@code out} name so
+ * the query service can tell the two index scans apart.
+ */
+@Service
+public class PlaceSearchService {
+
+    private static final Logger log = LoggerFactory.getLogger(PlaceSearchService.class);
+
+    private static final String TEXT_OUT = "txt";
+    private static final String GEO_OUT = "geo";
+
+    /** Everything except the bulky description/reviews fields. */
+    private static final String PROJECTION = """
+            META(p).id AS id, p.name, p.category, p.tags, p.address, p.location, \
+            p.phone, p.website, p.rating, p.reviewCount""";
+
+    private final Cluster cluster;
+    private final SearchProperties properties;
+
+    public PlaceSearchService(Cluster cluster, SearchProperties properties) {
+        this.cluster = cluster;
+        this.properties = properties;
+    }
+
+    public SearchResponse search(SearchCriteria criteria) {
+        List<String> conditions = new ArrayList<>();
+        List<String> usedIndexes = new ArrayList<>();
+        JsonObject params = JsonObject.create();
+
+        if (criteria.hasText()) {
+            // Unlike the geo query below, the text query stays a bound parameter: the
+            // planner still picks the FTS index for it (given the hint), and the search
+            // term is arbitrary user input that must never reach the statement text.
+            params.put("ftsText", JsonObject.create()
+                    .put("match", criteria.q())
+                    .put("operator", criteria.matchAll() ? "and" : "or"));
+            conditions.add("SEARCH(p, $ftsText, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(properties.textIndex(), TEXT_OUT));
+            usedIndexes.add(properties.textIndex());
+        }
+
+        if (criteria.hasGeo()) {
+            // The geo query has to be an inline literal, not a named parameter. The
+            // planner reads the query object at plan time to decide the geo FTS index
+            // applies; hand it a parameter and it silently falls back to a full
+            // PrimaryScan over the whole collection instead (measured: 777ms vs 6ms),
+            // and no USE INDEX hint talks it out of that. Inlining is safe here because
+            // lat/lon are range-checked finite doubles and distance is regex-validated,
+            // so neither can carry a quote. Double.toString() is locale-independent and
+            // always emits valid JSON.
+            conditions.add("SEARCH(p, {\"location\":{\"lon\":%s,\"lat\":%s},\"distance\":\"%s\",\"field\":\"location\"}, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(Double.toString(criteria.lon()), Double.toString(criteria.lat()),
+                            criteria.distance(), properties.geoIndex(), GEO_OUT));
+            usedIndexes.add(properties.geoIndex());
+        }
+
+        if (criteria.category() != null && !criteria.category().isBlank()) {
+            conditions.add("p.category = $category");
+            params.put("category", criteria.category());
+        }
+        if (criteria.minRating() != null) {
+            conditions.add("p.rating >= $minRating");
+            params.put("minRating", criteria.minRating());
+        }
+        if (criteria.maxRating() != null) {
+            conditions.add("p.rating <= $maxRating");
+            params.put("maxRating", criteria.maxRating());
+        }
+
+        String scoreExpression = criteria.hasText() ? "SEARCH_SCORE(p." + TEXT_OUT + ")" : "NULL";
+        StringBuilder statement = new StringBuilder("SELECT ")
+                .append(PROJECTION)
+                .append(", ").append(scoreExpression).append(" AS score")
+                .append(" FROM ").append(properties.keyspace()).append(" AS p")
+                .append(indexHint(criteria, usedIndexes));
+        if (!conditions.isEmpty()) {
+            statement.append(" WHERE ").append(String.join(" AND ", conditions));
+        }
+        statement.append(" ORDER BY ").append(orderBy(criteria));
+        // Literals, not parameters: a parameterised LIMIT cannot be pushed down into the
+        // FTS index scan, so the search service hands back every match and the query
+        // service fetches and sorts all of them before discarding the tail (measured:
+        // 359ms vs 19ms for a 992-hit term). Both values are validated ints.
+        statement.append(" LIMIT ").append(criteria.limit())
+                .append(" OFFSET ").append(criteria.offset());
+
+        log.debug("Search N1QL: {} | params: {}", statement, params);
+
+        long start = System.nanoTime();
+        QueryResult result = cluster.query(statement.toString(), QueryOptions.queryOptions().parameters(params));
+        List<PlaceHit> hits = result.rowsAsObject().stream().map(PlaceSearchService::toHit).toList();
+        long tookMillis = (System.nanoTime() - start) / 1_000_000;
+
+        List<String> plan = criteria.explain() ? explain(statement.toString(), params) : null;
+
+        return new SearchResponse(hits.size(), criteria.limit(), criteria.offset(), tookMillis,
+                expectedIndexes(criteria, usedIndexes), plan, hits);
+    }
+
+    /**
+     * The indexes this query is built to go through. FTS indexes are certain - they are
+     * pinned by the hint or, for geo, by the inlined query object. The GSI cases mirror
+     * what the planner was observed to do: category is the leading column of the
+     * composite index, rating alone needs its own index, and with neither predicate
+     * there is nothing to scan but the primary index. Pass {@code explain=true} to have
+     * the query service report the plan it actually chose instead of this.
+     */
+    private List<String> expectedIndexes(SearchCriteria criteria, List<String> ftsIndexes) {
+        if (!ftsIndexes.isEmpty()) {
+            return ftsIndexes;
+        }
+        boolean hasCategory = criteria.category() != null && !criteria.category().isBlank();
+        boolean hasRating = criteria.minRating() != null || criteria.maxRating() != null;
+        if (hasCategory) {
+            return List.of("idx_places_category_rating");
+        }
+        if (hasRating) {
+            return List.of("idx_places_rating");
+        }
+        return List.of("#primary");
+    }
+
+    /** The scan operators the query service actually picked, as "Operator(index)". */
+    private List<String> explain(String statement, JsonObject params) {
+        try {
+            QueryResult explained = cluster.query("EXPLAIN " + statement,
+                    QueryOptions.queryOptions().parameters(params));
+            List<String> scans = new ArrayList<>();
+            collectScans(explained.rowsAsObject().getFirst().getObject("plan"), scans);
+            return scans;
+        } catch (RuntimeException ex) {
+            log.warn("EXPLAIN failed for search query", ex);
+            return List.of("explain failed: " + ex.getMessage());
+        }
+    }
+
+    private static void collectScans(JsonObject node, List<String> scans) {
+        if (node == null) {
+            return;
+        }
+        String operator = node.getString("#operator");
+        if (operator != null && (operator.contains("Scan") || operator.contains("Fts"))) {
+            String index = node.getString("index");
+            scans.add(index == null ? operator : operator + "(" + index + ")");
+        }
+        for (String name : node.getNames()) {
+            Object child = node.get(name);
+            if (child instanceof JsonObject object) {
+                collectScans(object, scans);
+            } else if (child instanceof JsonArray array) {
+                array.forEach(item -> {
+                    if (item instanceof JsonObject object) {
+                        collectScans(object, scans);
+                    }
+                });
+            }
+        }
+    }
+
+    /** Full document by id, including the fields the search projection leaves out. */
+    public Optional<Map<String, Object>> findById(String id) {
+        QueryResult result = cluster.query(
+                "SELECT META(p).id AS id, p.* FROM " + properties.keyspace() + " AS p WHERE META(p).id = $id",
+                QueryOptions.queryOptions().parameters(JsonObject.create().put("id", id)));
+        // JsonObject is not a java.util.Map, so hand Jackson a plain map to serialize.
+        return result.rowsAsObject().stream().findFirst().map(JsonObject::toMap);
+    }
+
+    /**
+     * Without a hint the planner happily builds an IntersectScan over the FTS indexes
+     * <em>and</em> the category/rating GSI - and then SEARCH_SCORE() comes back MISSING
+     * for every row the GSI contributed (measured: 48 of 50 rows for a text search
+     * combined with a category filter). Pinning the scan to the FTS indexes keeps the
+     * scores intact, and leaves category/rating as ordinary post-filters. Only worth
+     * doing when a text search actually ran, since that is the only case with a score;
+     * a pure category/rating query is left alone so it can use the GSI.
+     */
+    private String indexHint(SearchCriteria criteria, List<String> ftsIndexes) {
+        if (!criteria.hasText() || ftsIndexes.isEmpty()) {
+            return "";
+        }
+        return ftsIndexes.stream()
+                .map(index -> index + " USING FTS")
+                .collect(Collectors.joining(", ", " USE INDEX (", ")"));
+    }
+
+    private String orderBy(SearchCriteria criteria) {
+        // Sorting by score only means anything when a text search actually ran.
+        SearchCriteria.SortBy sort = criteria.sort();
+        if (sort == SearchCriteria.SortBy.SCORE && !criteria.hasText()) {
+            sort = SearchCriteria.SortBy.RATING;
+        }
+        return switch (sort) {
+            case SCORE -> "SEARCH_SCORE(p." + TEXT_OUT + ") DESC";
+            case RATING -> "p.rating DESC";
+            case NAME -> "p.name ASC";
+        };
+    }
+
+    private static PlaceHit toHit(JsonObject row) {
+        return new PlaceHit(
+                row.getString("id"),
+                row.getString("name"),
+                row.getString("category"),
+                toStringList(row.getArray("tags")),
+                toAddress(row.getObject("address")),
+                toGeoPoint(row.getObject("location")),
+                row.getString("phone"),
+                row.getString("website"),
+                toDouble(row, "rating"),
+                toInteger(row, "reviewCount"),
+                toDouble(row, "score"));
+    }
+
+    private static List<String> toStringList(JsonArray array) {
+        if (array == null) {
+            return null;
+        }
+        return array.toList().stream().map(String::valueOf).toList();
+    }
+
+    private static Address toAddress(JsonObject o) {
+        if (o == null) {
+            return null;
+        }
+        return new Address(o.getString("street"), o.getString("city"), o.getString("region"),
+                o.getString("postalCode"), o.getString("country"));
+    }
+
+    private static GeoPoint toGeoPoint(JsonObject o) {
+        if (o == null) {
+            return null;
+        }
+        return new GeoPoint(o.getDouble("lon"), o.getDouble("lat"));
+    }
+
+    private static Double toDouble(JsonObject o, String field) {
+        Object value = o.get(field);
+        return (value instanceof Number n) ? n.doubleValue() : null;
+    }
+
+    private static Integer toInteger(JsonObject o, String field) {
+        Object value = o.get(field);
+        return (value instanceof Number n) ? n.intValue() : null;
+    }
+}
