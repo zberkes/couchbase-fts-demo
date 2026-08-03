@@ -29,8 +29,11 @@ import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
  * <li>category / rating -> ordinary N1QL predicates, backed by the
  * {@code idx_places_category_rating} GSI when no SEARCH() is present</li>
  * </ul>
- * Two SEARCH() calls on the same keyspace each need their own {@code out} name so
- * the query service can tell the two index scans apart.
+ * Each SEARCH() gets its own {@code out} name. That is not required to run - two
+ * unnamed SEARCH() calls are accepted, and a bare {@code SEARCH_SCORE()} still returns
+ * a score - but with two searches in play nothing then says <em>which</em> one the score
+ * came from. The names let {@code SEARCH_SCORE(p.txt)} mean the text relevance
+ * specifically, rather than whichever search the planner happened to score.
  */
 @Service
 public class PlaceSearchService {

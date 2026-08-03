@@ -137,6 +137,10 @@ curl 'localhost:8080/api/places/search?category=Museum&minRating=4.5&sort=rating
 
 ## Query-planner notes
 
+The rules below are specific to this codebase. For the general technique — how to combine
+`SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
+checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
+
 Four non-obvious things, all measured on this dataset. The first three are handled in
 `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
 

@@ -1,0 +1,333 @@
+# Combining FTS and N1QL in one Couchbase query
+
+A working guide to driving Couchbase Full Text Search from inside SQL++ (N1QL) with
+`SEARCH()`, while keeping ordinary predicates on GSI. Written for a developer picking this
+up cold, and structured so it can prime an AI agent during spec-driven development.
+
+**Provenance.** Every number and behaviour below was measured on Couchbase Server 7.6.11
+Enterprise (single node, Docker) with Java SDK 3.11.3 and Spring Boot 4.1, against a
+collection of 20 000 JSON documents averaging ~5.3 KB. Behaviour that depends on the query
+planner is version- and statistics-sensitive: treat the *rules* as durable and the
+*numbers* as illustrative, and re-verify with `EXPLAIN` on your own data. §8 says how.
+
+---
+
+## 1. When to use which index
+
+| Predicate | Belongs to | Why |
+| --- | --- | --- |
+| free text, relevance ranking, fuzzy/wildcard | **FTS** | GSI has no scoring or analysis |
+| geo radius / bounding box / polygon | **FTS** | GSI cannot express spatial containment |
+| equality and range on scalars (`category`, `rating`, dates) | **GSI** | far cheaper; single-digit ms |
+| existence / array containment | either | measure both |
+
+The reason to combine rather than choose: FTS returns *which documents match*, N1QL does the
+joining, projecting, sorting and paging, and GSI narrows the scalar dimensions. You get one
+round trip and one result shape instead of doing the intersection in application code.
+
+The reason **not** to combine: once N1QL post-filters an FTS result set, the `LIMIT` can no
+longer be pushed into the search — see Rule 2 and §6. If a query is dominated by scalar
+filters and only lightly textual, indexing those scalars into the FTS index and doing it all
+in one `SEARCH()` is usually faster.
+
+## 2. Anatomy of the statement
+
+```sql
+SELECT META(p).id AS id, p.name, p.rating,
+       SEARCH_SCORE(p.txt) AS score            -- (5)
+FROM   `bucket`.`scope`.`collection` AS p
+       USE INDEX (places_text_idx USING FTS)   -- (4)
+WHERE  SEARCH(p, $ftsText,                     -- (1) bound parameter
+              {"index": "places_text_idx", "out": "txt"})
+       AND SEARCH(p, {"location": {"lon": 19.04, "lat": 47.49},
+                      "distance": "25km", "field": "location"},
+              {"index": "places_geo_idx", "out": "geo"})   -- (2) inline literal
+       AND p.category = $category              -- (3) ordinary predicate
+ORDER BY SEARCH_SCORE(p.txt) DESC
+LIMIT 50 OFFSET 0                              -- (6) literals
+```
+
+1. **Query argument** — a query object, a query string, or a full search request.
+2. **Options** — `index` names the FTS index; `out` names this search's results (§7).
+3. Scalar predicates are plain SQL++ and are eligible for GSI.
+4. An index hint, needed for a reason that is not obvious (Rule 3).
+5. `SEARCH_SCORE(alias.outname)` is the relevance of that particular search.
+6. Literals, not parameters (Rule 2).
+
+## 3. The rules
+
+Numbered so a spec or review checklist can cite them.
+
+### Rule 1 — Inline the geo query object; bind the text one
+
+A geo `SEARCH()` whose query object arrives as a **named parameter does not use the geo
+index at all**. The planner reads the query object at plan time to decide the index applies;
+given a parameter it cannot, and silently falls back to `PrimaryScan3` over the entire
+collection. `USE INDEX (… USING FTS)` does **not** override this.
+
+```
+parameterised geo query  →  PrimaryScan3(#primary)   777 ms
+inlined geo query        →  IndexFtsSearch(geo_idx)    6 ms
+```
+
+There is no error, no warning — only a query that got 130× slower and will get worse as the
+collection grows. **This is the single most expensive mistake in this area.**
+
+A text `SEARCH()` does not have this problem: bound as a parameter it still resolves to
+`IndexFtsSearch` (with the hint from Rule 3). So:
+
+- **Text/user-supplied search terms → always a bound parameter.** They are arbitrary input;
+  they must never be concatenated into statement text.
+- **Geo coordinates → inline, after validating them into a shape that cannot carry a quote.**
+
+Minimum validation before inlining a coordinate:
+
+```java
+if (!Double.isFinite(lat) || !Double.isFinite(lon)) reject();   // NaN fails every comparison,
+if (lat < -90 || lat > 90) reject();                            // so it passes range checks
+if (lon < -180 || lon > 180) reject();
+if (!DISTANCE_PATTERN.matcher(distance).matches()) reject();    // ^\d+(\.\d+)?(mm|cm|in|yd|ft|km|mi|m)$
+```
+
+Then emit with `Double.toString()`, which is locale-independent (`String.format` with a
+default locale will happily produce `47,4979` and corrupt the JSON) and always valid JSON.
+
+If you cannot validate an input into a closed shape, do not inline it. Accept the primary
+scan, or restructure the query.
+
+### Rule 2 — `LIMIT` and `OFFSET` must be literals
+
+A parameterised `LIMIT` is not pushed into the FTS scan. The search service returns *every*
+match, the query service fetches and sorts all of them, and then discards the tail.
+
+```
+LIMIT $limit   →  359 ms   (992-hit term, 50 rows wanted)
+LIMIT 50       →   19 ms
+```
+
+Validate the integers (positive, capped, non-negative offset) and concatenate them. They are
+ints you control; there is no injection surface.
+
+### Rule 3 — Pin the scan with `USE INDEX` when you need `SEARCH_SCORE()`
+
+With a text `SEARCH()` **and** a scalar predicate, the planner builds an `IntersectScan`
+over the FTS index *and* the GSI. Rows that reach the result via the GSI arrive with
+`SEARCH_SCORE()` **MISSING** — not null, absent.
+
+```
+text + category, no hint   →  48 of 50 rows had no score
+text + category + rating   →  16 of 16 rows had no score
+same queries, hinted       →  0 missing
+```
+
+`ORDER BY SEARCH_SCORE(...) DESC` then sorts on a mostly-absent value, so the endpoint
+quietly returns badly ranked results. Nothing fails; the output is just wrong.
+
+```sql
+FROM `b`.`s`.`c` AS p USE INDEX (places_text_idx USING FTS)
+```
+
+The hint takes the GSI out of the plan, making `category`/`rating` post-filters. That is a
+deliberate trade: correct ranking costs you the GSI narrowing (§6).
+
+Apply the hint **only when a text search is present**. A query with no `SEARCH()` has no
+score to protect and should be left unhinted so it can use its GSI — that path is ~6 ms.
+
+### Rule 4 — Scores are not guaranteed when two FTS scans intersect
+
+Rule 3's hint fixes the GSI case completely. It does **not** make scores unconditional when
+a geo filter puts a second `IndexFtsSearch` into the intersect. On identical, fully indexed
+data, the *first execution of a query shape* can return rows with no score; a repeat has
+them all:
+
+```
+term A, 1st run: 44 of 44 missing   2nd run: 0 missing
+term B, 1st run: 23 of 37 missing   2nd run: 0 missing
+term C, 1st run:  0 missing
+```
+
+Not deterministic, not tied to indexing having just finished. Consequences:
+
+- Treat relevance sort as **best-effort** when text and geo are combined; document it.
+- Never assert "all rows scored" on a single execution of a two-index query in a test — warm
+  the query up first, or the test is flaky (this is how it was found).
+- If ranking must be exact with a geo constraint, put the geopoint into the *same* FTS index
+  as the text fields and use one `SEARCH()` with a conjunction, instead of two.
+
+### Rule 5 — Composite GSI column order decides what is usable
+
+`(category, rating)` serves `category = ?`, and `category = ? AND rating >= ?`. It does
+**not** serve `rating >= ?` alone — `rating` is not a prefix, so that query goes to
+`PrimaryScan3`.
+
+```
+rating only, composite index only  →  214 ms  (PrimaryScan3)
+rating only, plus (rating) index   →    8 ms
+```
+
+Enumerate the filter combinations your API actually allows and check each one's plan. A
+filter that is optional in the API is a filter that will arrive alone.
+
+### Rule 6 — A query with no predicates is a full scan
+
+`SELECT … ORDER BY rating DESC LIMIT 50` with no `WHERE` is `PrimaryScan3` plus a sort of
+everything: ~300 ms at 20 k documents, and linear from there. Either require at least one
+filter, or accept it knowingly.
+
+## 4. Designing the FTS index
+
+Key points for an index that `SEARCH()` can use from N1QL, in the JSON definition:
+
+- **`doc_config.mode: "scope.collection.type_field"`** and a `types` key of
+  `"<scope>.<collection>"` — this is what binds the index to a non-default collection.
+- **`sourceName`** is the bucket.
+- **`default_mapping.enabled: false`** with an explicit type mapping, so you index the
+  fields you meant to and nothing else.
+- **`include_in_all: true`** on text fields puts them in the `_all` composite field, which is
+  what makes an unqualified `{"match": "..."}` search every field at once. Without it, a
+  general search box has nothing to search.
+- **Geopoints** are a field of `"type": "geopoint"` on the *object* holding the coordinates.
+  Couchbase accepts several document shapes; `{"lon": ..., "lat": ...}` matches the query
+  syntax exactly and is the least confusing.
+- **Analyzer per field.** `standard` for prose, `keyword` for tags/codes/postcodes you want
+  matched whole. Getting this wrong is invisible until someone searches for `open-24-7` and
+  gets nothing.
+- **`docvalues: true`** where you may want to sort or facet on the field later.
+
+Ship the definitions as files in version control and create them from the application at
+startup (check existence, create if missing). Keeping them only in a provisioning script
+means a fresh environment silently lacks an index that was added later; keeping them in the
+app means one code path covers production, a developer machine and a Testcontainers instance.
+Rewrite `sourceName` and the `types` key from configuration when you load them, so the same
+file works against any bucket/scope/collection.
+
+## 5. Security boundary
+
+| Part of the statement | Treatment |
+| --- | --- |
+| text search term | **bound parameter** — never in statement text |
+| category, rating, any user-supplied scalar | **bound parameter** |
+| lat / lon | inline, after finite + range validation (Rule 1) |
+| distance | inline, after regex validation |
+| limit / offset | inline, after integer + bound validation |
+| bucket / scope / collection / index names | from configuration, validated against `[A-Za-z0-9_.\-%]+` at startup |
+
+Keyspace and index names cannot be bound as parameters, so they must come from configuration
+rather than from a request, and be validated once at startup rather than per query.
+
+Worth testing explicitly: send `" OR 1=1 --`, `'; DROP COLLECTION x; --`, and a payload that
+mimics FTS query JSON (`{"match":"x"}} AND SEARCH(...)`) as the search term. Correct
+behaviour is a 200 with the string treated as text.
+
+## 6. Performance model
+
+What determines cost, in order of impact:
+
+1. **Whether the `LIMIT` reached the scan.** If it did, you pay for ~`limit` documents. If a
+   post-filter follows the scan, the engine must fetch enough matches to satisfy the filter —
+   potentially all of them.
+2. **How many documents the scan matched**, since each match may be fetched.
+3. **The sort.** Sorting on a non-indexed field forces the fetch of every matching document.
+
+Representative timings (20 k docs, `limit=50`, warm):
+
+| Query | Time | Note |
+| --- | --- | --- |
+| `category` (+ `rating`) via GSI | ~6 ms | limit pushed down |
+| geo 2 km (20 matches) | ~7 ms | |
+| `rating` only, with its own index | ~8 ms | |
+| text only | ~18 ms | limit pushed into FTS |
+| geo 25 km (~1000 matches) | ~145 ms | fetch dominates |
+| no filters at all | ~300 ms | primary scan + sort |
+| text + `category` + `rating` | ~350 ms | post-filter, no limit pushdown |
+| text + geo + filters | ~460 ms | two scans intersect, then post-filter |
+
+The jump from 18 ms to 350 ms when a category filter is added is Rule 3's trade-off, not a
+bug. If that matters more than exact scoring, move the scalar fields into the FTS index and
+express everything as one `SEARCH()`.
+
+## 7. `out` names and `SEARCH_SCORE()`
+
+`out` is **not** required. Two `SEARCH()` calls without out names run fine, a bare
+`SEARCH_SCORE()` still returns a score, and even duplicate out names are accepted rather than
+rejected — all verified.
+
+What `out` buys you is knowing *which* search a score came from. With two searches and no
+names, `SEARCH_SCORE()` returns a number with no way to say whether it is the text relevance
+or the geo match. Name every search as soon as there is more than one, and reference scores
+as `SEARCH_SCORE(alias.outname)`.
+
+`SEARCH_META(alias.outname)` gives the id, score and match locations for the same search.
+
+## 8. Verifying — the part that matters most
+
+Nothing above should be trusted from reading. Every claim here was produced this way, and
+every claim should be re-checked on a new version or a new dataset.
+
+**Read the plan.** `EXPLAIN <statement>` and look at the scan operators:
+
+| What you see | What it means |
+| --- | --- |
+| `IndexFtsSearch` + index name | the FTS index is doing the work |
+| `IndexScan3` + index name | a GSI is doing the work |
+| `IntersectScan` over several | more than one index, results intersected |
+| **`PrimaryScan3` / `#primary`** | **full collection scan — almost always a defect** |
+
+`PrimaryScan3` in a plan that names an FTS index in its `SEARCH()` is the signature of
+Rule 1: the index was named but not used.
+
+**Compare against the FTS service directly.** `POST /api/index/<name>/query` on port 8094
+answers in ~1–2 ms. If the same predicate costs hundreds of milliseconds through N1QL, the
+difference is the N1QL side — pushdown, fetch or sort — not the index.
+
+**Isolate one variable at a time.** The findings above came from binary-searching the
+difference between a fast statement and a slow one: parameter vs literal, hint vs no hint,
+projection by projection. A whole statement compared against another whole statement teaches
+nothing.
+
+**Expose the plan through the API.** An `explain=true` query parameter that returns the scan
+operators alongside the results turns "which index did that use" from an investigation into a
+single call, and lets tests assert on it.
+
+**Assert plans in tests.** A test that checks only the rows will pass while performance
+silently collapses. Assert the operator:
+
+```java
+assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"));
+```
+
+**Wait for indexing before drawing conclusions.** FTS ingests asynchronously; after a bulk
+load, `/api/index/<name>/count` must reach the document count before search results mean
+anything. Partial results during ingestion look exactly like a broken query.
+
+## 9. Checklist
+
+For a review, or as acceptance criteria in a spec.
+
+- [ ] Geo query object inlined from validated finite doubles; user text bound as a parameter
+- [ ] `Double.toString()` (or an explicitly locale-independent format) for inlined numbers
+- [ ] `LIMIT`/`OFFSET` are validated integer literals, not parameters
+- [ ] `USE INDEX (… USING FTS)` present exactly when a text search is, and absent otherwise
+- [ ] Relevance sort documented as best-effort where two FTS scans can intersect
+- [ ] A GSI exists for every filter combination the API permits, including each filter alone
+- [ ] Unfiltered queries are either rejected or knowingly accepted as a full scan
+- [ ] `EXPLAIN` checked for every combination; no `PrimaryScan3` where an index was intended
+- [ ] Plans asserted in tests, not just result rows
+- [ ] Index definitions in version control and created by the application, not only by a script
+- [ ] Keyspace and index names come from configuration and are validated at startup
+- [ ] Hostile-input tests for the search term
+- [ ] Tests wait for FTS ingestion; two-index score assertions warm up first
+
+## 10. Symptom → cause
+
+| Symptom | Likely cause |
+| --- | --- |
+| Query is orders of magnitude slower than the FTS service alone | Rule 1 (parameterised geo query) or Rule 2 (parameterised `LIMIT`) |
+| `EXPLAIN` shows `PrimaryScan3` despite naming an FTS index | Rule 1 |
+| Relevance order looks arbitrary; many rows have no score | Rule 3 (GSI joined the intersect) |
+| Scores missing on the first call, fine afterwards | Rule 4 (two FTS scans intersecting) |
+| One filter is fast, the same filter alone is slow | Rule 5 (not a prefix of the composite index) |
+| Search returns fewer results than expected right after a load | FTS still ingesting (§8) |
+| A tag or code never matches | `standard` analyzer where `keyword` was meant (§4) |
+| An unqualified search matches nothing | `include_in_all` not set on the fields (§4) |
+| Query works locally, fails on a fresh environment | index created by hand, not by the application (§4) |

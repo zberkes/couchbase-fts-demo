@@ -85,6 +85,10 @@ bound as parameters.
 
 ## Query-planner constraints (do not "clean these up")
 
+`docs/n1ql-fts-queries.md` is the general guide to this technique — rules, security
+boundary, verification method, symptom→cause table. Read it before changing how the
+statement is built, and update it if you learn something new about the planner.
+
 `PlaceSearchService` looks inconsistent on purpose. Each of these was measured on this
 dataset; the comments in the file record the numbers, and README.md explains them in full.
 
