@@ -1,0 +1,107 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A demo of driving **both Couchbase FTS indexes from inside N1QL** (`SEARCH()`), while
+`category`/`rating` stay ordinary N1QL predicates backed by GSI. Couchbase runs in Docker;
+a Spring Boot 4.1 / Java 25 app seeds ~20k documents and serves a search API.
+
+The repo root is `/home/zoli/work/vibe/couchbase`; the Gradle project lives in
+`couchbase-fts-demo/`. Commit after each completed task.
+
+## Commands
+
+```bash
+docker compose up -d                  # server + one-shot idempotent init container
+docker compose up couchbase-init      # re-run init alone (safe, reports "already exists")
+docker compose down -v                # wipe everything including the data volume
+
+cd couchbase-fts-demo
+./gradlew bootRun                     # seeds on startup, then serves :8080
+./gradlew compileJava
+./gradlew test                        # JUnit 5; only CouchbaseFtsDemoApplicationTests so far,
+                                      # and it needs Couchbase up (it loads the full context)
+./gradlew test --tests '*CouchbaseFtsDemoApplicationTests.contextLoads'   # single test
+
+# see the generated N1QL
+./gradlew bootRun --args="--logging.level.zoli.couchbaseftsdemo.search=DEBUG"
+```
+
+Web console <http://localhost:8091> (`admin`/`password123`). Query service on 8093, FTS on
+8094 — both are reachable with plain curl and are the fastest way to check a hypothesis:
+
+```bash
+curl -s -u admin:password123 -X POST http://localhost:8093/query/service \
+  --data-urlencode 'statement=SELECT COUNT(*) FROM `demo`.`app`.`documents`'
+curl -s -u admin:password123 http://localhost:8094/api/index/places_text_idx/count
+```
+
+## Timing expectations
+
+Seeding 20k documents takes seconds, but **FTS indexing them takes ~6 minutes** afterwards.
+Searches return partial results until `…/api/index/<name>/count` reaches 20000 — do not
+conclude a query is broken before checking that. A full `down -v` → working state cycle is
+~10 minutes, so prefer re-running `couchbase-init` over wiping the volume.
+
+## Architecture
+
+`docker/init-cluster.sh` is the single source of truth for cluster topology: it creates the
+cluster, bucket, `app.documents` scope/collection, the GSI indexes, and the FTS indexes from
+`docker/fts/*.json`. Every step is idempotent and re-runnable. New index → add it there, not
+just to a live cluster, or a fresh clone will not have it.
+
+The app splits into three packages under `zoli.couchbaseftsdemo`:
+
+- `place` — the `Place` entity (`@Document` + `@Scope("app")` + `@Collection("documents")`),
+  plus `PlaceGenerator`, which scatters locations ±0.15° around 20 real city centres so geo
+  queries cluster meaningfully instead of returning uniform noise.
+- `seed` — `PlaceDataSeeder`, an `ApplicationRunner` that tops the collection up to
+  `app.seed.target-count` and skips when it is already there.
+- `search` — `PlaceSearchService` builds one N1QL statement combining both FTS indexes and
+  the N1QL predicates. This is where the non-obvious behaviour lives.
+
+Keyspace and index names come from `app.search.*` and are validated against
+`[A-Za-z0-9_.\-%]+` at startup, because they are interpolated into the statement rather than
+bound as parameters.
+
+## Query-planner constraints (do not "clean these up")
+
+`PlaceSearchService` looks inconsistent on purpose. Each of these was measured on this
+dataset; the comments in the file record the numbers, and README.md explains them in full.
+
+- **The geo query object is inlined, not parameterised.** The planner inspects it at plan
+  time to decide the geo index applies; as a parameter it falls back to `PrimaryScan3` over
+  the whole collection and no `USE INDEX` hint overrides that (777ms → 6ms). Safe only
+  because lat/lon are range-checked finite doubles and `distance` is regex-validated.
+- **The text query stays a bound parameter.** It is arbitrary user input and must never
+  reach the statement text; it is pushed down correctly anyway.
+- **`LIMIT`/`OFFSET` are integer literals.** A parameterised `LIMIT` is not pushed into the
+  FTS scan, so every match gets fetched and sorted before the tail is discarded
+  (359ms → 19ms).
+- **`USE INDEX (... USING FTS)` is added when a text search is present.** Otherwise the GSI
+  joins the `IntersectScan` and `SEARCH_SCORE()` comes back MISSING for the rows it
+  contributed (48 of 50 in one measurement), silently breaking `sort=score`. Queries with no
+  text search are deliberately left unhinted so they can still use the GSI.
+- **`idx_places_rating` exists because `rating` is the second column** of
+  `idx_places_category_rating` and so has no usable prefix on its own (214ms → 8ms).
+
+Two `SEARCH()` calls on the same keyspace each need their own `out` name (`txt`, `geo`).
+
+`expectedIndexes` in the response is derived from the predicates, not measured. If you change
+the predicate/index mapping, re-check it against reality with `explain=true`, which returns
+the scan operators the query service actually chose.
+
+## Verifying changes
+
+The app talks to a real Couchbase; there is no meaningful test double. When changing search
+behaviour, check both correctness and the plan:
+
+```bash
+curl -s 'localhost:8080/api/places/search?minRating=4.5&explain=true' | jq '.expectedIndexes, .plan'
+```
+
+A geo sanity check that catches indexing mistakes: a 20km radius around a city anchor must
+return only that city's documents, and shrinking the radius must produce a smooth gradient
+(1/5/10/20km around Budapest ≈ 4/106/432/1010).
