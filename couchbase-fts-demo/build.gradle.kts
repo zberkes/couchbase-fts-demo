@@ -30,11 +30,27 @@ dependencies {
     annotationProcessor("org.projectlombok:lombok")
     testImplementation("org.springframework.boot:spring-boot-starter-couchbase-test")
     testImplementation("org.springframework.boot:spring-boot-starter-data-couchbase-test")
+    testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation("org.springframework.boot:spring-boot-testcontainers")
+    testImplementation("org.testcontainers:testcontainers-couchbase")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testCompileOnly("org.projectlombok:lombok")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testAnnotationProcessor("org.projectlombok:lombok")
 }
 
-tasks.withType<Test> {
-    useJUnitPlatform()
+// Self-contained: spins up its own Couchbase via Testcontainers.
+tasks.named<Test>("test") {
+    useJUnitPlatform { excludeTags("smoke") }
+}
+
+// Runs against the local instance from docker-compose, with its seeded 20k documents.
+// Aborts (does not fail) when nothing is listening on :8091.
+tasks.register<Test>("smokeTest") {
+    group = "verification"
+    description = "Smoke-tests the running local Couchbase and its full dataset."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform { includeTags("smoke") }
+    outputs.upToDateWhen { false }
 }

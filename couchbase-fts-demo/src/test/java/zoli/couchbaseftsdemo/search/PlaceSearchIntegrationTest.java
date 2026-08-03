@@ -1,0 +1,256 @@
+package zoli.couchbaseftsdemo.search;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpStatus;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.couchbase.BucketDefinition;
+import org.testcontainers.couchbase.CouchbaseContainer;
+import org.testcontainers.couchbase.CouchbaseService;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerImageName;
+
+import com.couchbase.client.java.Cluster;
+import com.couchbase.client.java.manager.search.SearchIndex;
+
+/**
+ * End-to-end against a throwaway Couchbase, on a small dataset so FTS indexing finishes in
+ * seconds. The container hands out nothing but an empty bucket, so this also covers
+ * {@code CouchbaseProvisioner} building the scope, collection and every index from scratch.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "app.seed.target-count=" + PlaceSearchIntegrationTest.DOCUMENT_COUNT,
+        "app.seed.batch-size=100"
+})
+@Testcontainers
+class PlaceSearchIntegrationTest {
+
+    // Big enough that intersecting a text term, a radius and a category still
+    // leaves rows to assert on: 20 cities x 20 categories divides fast.
+    static final int DOCUMENT_COUNT = 1_000;
+
+    @Container
+    static final CouchbaseContainer COUCHBASE = new CouchbaseContainer(
+            DockerImageName.parse("couchbase/server:7.6.11"))
+            .withCredentials("admin", "password123")
+            .withBucket(new BucketDefinition("demo").withQuota(256).withPrimaryIndex(false))
+            .withEnabledServices(CouchbaseService.KV, CouchbaseService.QUERY,
+                    CouchbaseService.INDEX, CouchbaseService.SEARCH)
+            .withServiceQuota(CouchbaseService.SEARCH, 512)
+            .withStartupTimeout(Duration.ofMinutes(5));
+
+    @DynamicPropertySource
+    static void couchbaseProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.couchbase.connection-string", COUCHBASE::getConnectionString);
+        registry.add("spring.couchbase.username", COUCHBASE::getUsername);
+        registry.add("spring.couchbase.password", COUCHBASE::getPassword);
+    }
+
+    @LocalServerPort
+    private int port;
+
+    @Autowired
+    private Cluster cluster;
+
+    private SearchApiClient api;
+
+    /**
+     * Provisioning and seeding are done by the time the context is up, but FTS ingests
+     * asynchronously - every search assertion below depends on it having caught up.
+     */
+    @BeforeEach
+    void awaitFullyIndexed() {
+        api = new SearchApiClient(port);
+        Awaitility.await("FTS indexes catch up with the seeded documents")
+                .atMost(Duration.ofMinutes(3))
+                .pollInterval(Duration.ofSeconds(2))
+                .until(() -> cluster.searchIndexes().getIndexedDocumentsCount("places_text_idx") >= DOCUMENT_COUNT
+                        && cluster.searchIndexes().getIndexedDocumentsCount("places_geo_idx") >= DOCUMENT_COUNT);
+    }
+
+    @Test
+    @DisplayName("provisions scope, collection and every index from a bare bucket")
+    void provisionsEverything() {
+        Set<String> ftsIndexes = cluster.searchIndexes().getAllIndexes().stream()
+                .map(SearchIndex::name)
+                .collect(Collectors.toSet());
+        assertThat(ftsIndexes).contains("places_text_idx", "places_geo_idx");
+
+        List<String> gsi = cluster
+                .query("SELECT RAW name FROM system:indexes WHERE keyspace_id = 'documents'")
+                .rowsAs(String.class);
+        assertThat(gsi).contains("#primary", "idx_places_category_rating", "idx_places_rating");
+    }
+
+    @Test
+    @DisplayName("seeds the configured number of documents")
+    void seedsDocuments() {
+        assertThat(documentCount()).isEqualTo(DOCUMENT_COUNT);
+    }
+
+    @Test
+    @DisplayName("full text search hits the FTS index and scores every row")
+    void textSearch() {
+        SearchResponse response = api.search("q=cafe&limit=20&explain=true");
+
+        assertThat(response.results()).isNotEmpty();
+        assertThat(response.expectedIndexes()).containsExactly("places_text_idx");
+        assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"));
+        assertThat(response.results()).allSatisfy(hit -> assertThat(hit.score()).isNotNull());
+    }
+
+    @Test
+    @DisplayName("scores stay populated when N1QL filters are added")
+    void textSearchWithFiltersKeepsScores() {
+        SearchResponse response = api.search("q=cafe&category=Cafe&minRating=2&limit=20&explain=true");
+
+        // The USE INDEX hint must keep the GSI out of the intersect, or scores go missing.
+        assertThat(response.plan()).noneMatch(step -> step.contains("idx_places_category_rating"));
+        assertThat(response.results()).allSatisfy(hit -> {
+            assertThat(hit.score()).isNotNull();
+            assertThat(hit.category()).isEqualTo("Cafe");
+            assertThat(hit.rating()).isGreaterThanOrEqualTo(2.0);
+        });
+    }
+
+    @Test
+    @DisplayName("geo search returns only places inside the radius")
+    void geoSearch() {
+        // Budapest is one of the generator's anchors; points scatter +-0.15 degrees around it.
+        SearchResponse response = api.search("lat=47.4979&lon=19.0402&distance=25km&limit=100&explain=true");
+
+        assertThat(response.results()).isNotEmpty();
+        assertThat(response.expectedIndexes()).containsExactly("places_geo_idx");
+        assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(places_geo_idx)"));
+        assertThat(response.results())
+                .allSatisfy(hit -> assertThat(hit.address().getCity()).isEqualTo("Budapest"));
+    }
+
+    @Test
+    @DisplayName("a tighter radius returns strictly fewer places")
+    void geoRadiusDiscriminates() {
+        int wide = api.search("lat=47.4979&lon=19.0402&distance=25km&limit=100").count();
+        int narrow = api.search("lat=47.4979&lon=19.0402&distance=1km&limit=100").count();
+
+        assertThat(wide).isPositive();
+        assertThat(narrow).isLessThan(wide);
+    }
+
+    @Test
+    @DisplayName("category and rating filters are served by GSI, not by a primary scan")
+    void n1qlFiltersUseTheirIndexes() {
+        SearchResponse byCategory = api.search("category=Museum&limit=20&explain=true");
+        assertThat(byCategory.expectedIndexes()).containsExactly("idx_places_category_rating");
+        assertThat(byCategory.plan()).anyMatch(step -> step.contains("idx_places_category_rating"));
+        assertThat(byCategory.results()).allSatisfy(hit -> assertThat(hit.category()).isEqualTo("Museum"));
+
+        // rating is the second column of the composite index, so it needs one of its own
+        SearchResponse byRating = api.search("minRating=4.5&limit=20&explain=true");
+        assertThat(byRating.expectedIndexes()).containsExactly("idx_places_rating");
+        assertThat(byRating.plan()).anyMatch(step -> step.contains("idx_places_rating"));
+        assertThat(byRating.results())
+                .allSatisfy(hit -> assertThat(hit.rating()).isGreaterThanOrEqualTo(4.5));
+    }
+
+    @Test
+    @DisplayName("both FTS indexes plus both N1QL filters in one query")
+    void allFourFiltersTogether() {
+        // A wide radius keeps the geo scan in the plan without narrowing the
+        // intersection to nothing on this small dataset.
+        String query = "q=cafe&lat=47.4979&lon=19.0402&distance=3000km&category=Cafe&limit=50";
+        SearchResponse response = api.search(query + "&explain=true");
+
+        assertThat(response.expectedIndexes()).containsExactly("places_text_idx", "places_geo_idx");
+        assertThat(response.plan())
+                .anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"))
+                .anyMatch(step -> step.contains("IndexFtsSearch(places_geo_idx)"));
+        assertThat(response.results()).isNotEmpty();
+        assertThat(response.results())
+                .allSatisfy(hit -> assertThat(hit.category()).isEqualTo("Cafe"));
+
+        // Scores are deliberately not asserted on the response above. When two FTS index
+        // scans intersect, the first execution of a query shape can come back with
+        // SEARCH_SCORE() missing on some or all rows (measured: 44 of 44 once, 23 of 37
+        // for another term, 0 for a third) and a repeat then has them all. A single
+        // text-index scan does not do this - see textSearchWithFiltersKeepsScores.
+        assertThat(api.search(query).results())
+                .as("a repeated two-index query should carry scores")
+                .allSatisfy(hit -> assertThat(hit.score()).isNotNull());
+    }
+
+    @Test
+    @DisplayName("paging returns disjoint pages")
+    void paging() {
+        List<String> first = api.search("sort=name&limit=5&offset=0").results()
+                .stream().map(PlaceHit::id).toList();
+        List<String> second = api.search("sort=name&limit=5&offset=5").results()
+                .stream().map(PlaceHit::id).toList();
+
+        assertThat(first).hasSize(5);
+        assertThat(first).doesNotContainAnyElementsOf(second);
+    }
+
+    @Test
+    @DisplayName("a place can be fetched by id with the fields the search omits")
+    void fetchById() {
+        PlaceHit hit = api.search("limit=1").results().getFirst();
+
+        assertThat(api.byId(hit.id()).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(api.byId(hit.id()).getBody()).containsKeys("description", "reviews", "location");
+        assertThat(api.byId("does-not-exist").getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    @DisplayName("invalid parameters are rejected instead of reaching the query")
+    void validation() {
+        assertThat(api.statusOf("lat=47.5")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("lat=99&lon=19")).isEqualTo(HttpStatus.BAD_REQUEST);
+        // NaN fails every comparison, so it would slip past the range checks
+        assertThat(api.statusOf("lat=NaN&lon=19")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("lat=47.5&lon=19&distance=10parsec")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("minRating=5&maxRating=1")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("sort=banana")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("offset=-1")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOf("limit=0")).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    @DisplayName("limit is capped at the configured maximum")
+    void limitIsCapped() {
+        assertThat(api.search("limit=100000").limit()).isEqualTo(100);
+    }
+
+    @Test
+    @DisplayName("hostile search terms are treated as text, not as query syntax")
+    void searchTermIsNotInterpreted() {
+        List<String> probes = List.of(
+                "\" OR 1=1 --",
+                "'; DROP COLLECTION documents; --",
+                "{\"match\":\"x\"}} AND SEARCH(p,{\"match\":\"y\"})",
+                "cafe\" }, {\"index\":\"places_geo_idx\"}) OR (1=1");
+
+        for (String probe : probes) {
+            assertThat(api.searchFor(probe)).as("probe %s", probe).isNotNull();
+        }
+        assertThat(documentCount()).isEqualTo(DOCUMENT_COUNT);
+    }
+
+    private long documentCount() {
+        return cluster.query("SELECT RAW COUNT(*) FROM `demo`.`app`.`documents`")
+                .rowsAs(Long.class).getFirst();
+    }
+}

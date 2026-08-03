@@ -19,6 +19,23 @@ The split is deliberate: the script only gets the cluster as far as an **empty
 collection**. Indexes and data belong to the application, so pointing the app at any
 prepared bucket brings it to a working state.
 
+## Tests
+
+```bash
+cd couchbase-fts-demo
+./gradlew test        # self-contained: starts its own Couchbase, seeds 1k docs, ~75s
+./gradlew smokeTest   # against the running instance and its 20k docs, ~5s
+```
+
+`PlaceSearchIntegrationTest` needs nothing but Docker — Testcontainers hands the app a bare
+bucket, so it also covers the provisioner building the scope, collection and every index
+from scratch. `FullDatasetSmokeTest` is excluded from `test` and asserts what only the full
+dataset shows: per-city geo isolation, and that every filter combination goes through the
+index the API claims. It aborts rather than fails when nothing is listening on :8091.
+
+Both suites assert on the `explain=true` plan, so a change that silently stops using an
+index breaks the build instead of merely getting slower.
+
 ## Requirements
 
 Docker, and a **JDK 25** installation — the Gradle toolchain requires it and
@@ -143,6 +160,15 @@ a `category` filter the planner builds an `IntersectScan` over the FTS index *an
 Pinning the scan with `USE INDEX (... USING FTS)` when a text search is present restores
 full score coverage; category/rating become post-filters. Queries *without* a text search
 are deliberately left unhinted so they can still use the GSI.
+
+The hint fixes the GSI case completely — a **single** FTS scan scores every row, whatever
+N1QL filters are stacked on top. It does *not* make scores unconditional when a geo filter
+puts a **second** FTS scan into the intersect: there, the first execution of a query shape
+can come back with `score` missing on some or all rows, and a repeat then has them all
+(measured on identical data: 44 of 44 missing, then 0; another term 23 of 37, then 0; a
+third 0 on the first try). So treat `sort=score` as best-effort when `q` and `lat`/`lon`
+are combined, and rely on it when only `q` is used. This is also why the test suite warms
+the query up before asserting scores on the two-index path.
 
 **4. `rating` alone could not use the composite index.** `idx_places_category_rating` is
 `(category, rating)`, so a rating-only filter has no usable prefix and the planner went

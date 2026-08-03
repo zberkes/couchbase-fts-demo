@@ -18,15 +18,17 @@ import org.springframework.stereotype.Component;
 
 import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.json.JsonObject;
+import com.couchbase.client.java.manager.collection.CollectionManager;
+import com.couchbase.client.java.manager.collection.ScopeSpec;
 import com.couchbase.client.java.manager.search.SearchIndex;
 
 import zoli.couchbaseftsdemo.search.SearchProperties;
 
 /**
- * Creates the GSI and FTS indexes the search API needs, at startup, if they are not
- * there yet. The Docker init script only has to get as far as a bucket with the scope
- * and collection in it; everything below that is the application's business, so a fresh
- * cluster reaches a working state by starting the app.
+ * Creates whatever the search API needs but is missing: the scope, the collection, the
+ * GSI indexes, the FTS indexes. Anything that already exists is left alone. The Docker
+ * init script only has to produce an empty bucket, so pointing the app at one - including
+ * the bare bucket a Testcontainers instance hands out - is enough to reach a working state.
  * <p>
  * Runs before {@code PlaceDataSeeder} because the seeder counts existing documents,
  * which needs an index to answer.
@@ -61,11 +63,32 @@ public class CouchbaseProvisioner implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         if (!provisionProperties.enabled()) {
-            log.info("Index provisioning disabled (app.provision.enabled=false).");
+            log.info("Provisioning disabled (app.provision.enabled=false).");
             return;
         }
+        ensureScopeAndCollection();
         ensureGsiIndexes();
         ensureFtsIndexes();
+    }
+
+    private void ensureScopeAndCollection() {
+        CollectionManager collections = cluster.bucket(properties.bucket()).collections();
+        List<ScopeSpec> scopes = collections.getAllScopes();
+
+        if (scopes.stream().noneMatch(scope -> scope.name().equals(properties.scope()))) {
+            collections.createScope(properties.scope());
+            log.info("Scope '{}' created.", properties.scope());
+            scopes = collections.getAllScopes();
+        }
+
+        boolean collectionExists = scopes.stream()
+                .filter(scope -> scope.name().equals(properties.scope()))
+                .flatMap(scope -> scope.collections().stream())
+                .anyMatch(collection -> collection.name().equals(properties.collection()));
+        if (!collectionExists) {
+            collections.createCollection(properties.scope(), properties.collection());
+            log.info("Collection '{}.{}' created.", properties.scope(), properties.collection());
+        }
     }
 
     private void ensureGsiIndexes() {
@@ -77,14 +100,31 @@ public class CouchbaseProvisioner implements ApplicationRunner {
                 RATING_INDEX);
     }
 
+    /**
+     * Retries because the query service, and a freshly created collection, both take a
+     * moment to become visible - on a cold cluster the first statement typically fails a
+     * few times before the keyspace resolves.
+     */
     private void runStatement(String statement, String label) {
-        try {
-            cluster.query(statement);
-            log.info("GSI index '{}' is present.", label);
-        } catch (RuntimeException ex) {
-            log.error("Could not create GSI index '{}': {}", label, ex.toString());
-            throw ex;
+        RuntimeException last = null;
+        for (int attempt = 1; attempt <= 30; attempt++) {
+            try {
+                cluster.query(statement);
+                log.info("GSI index '{}' is present.", label);
+                return;
+            } catch (RuntimeException ex) {
+                last = ex;
+                log.debug("GSI index '{}' not ready (attempt {}/30): {}", label, attempt, ex.toString());
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw ex;
+                }
+            }
         }
+        log.error("Could not create GSI index '{}' after 30 attempts.", label);
+        throw last;
     }
 
     private void ensureFtsIndexes() {

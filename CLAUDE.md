@@ -21,9 +21,11 @@ docker compose down -v                # wipe everything including the data volum
 cd couchbase-fts-demo
 ./gradlew bootRun                     # seeds on startup, then serves :8080
 ./gradlew compileJava
-./gradlew test                        # JUnit 5; only CouchbaseFtsDemoApplicationTests so far,
-                                      # and it needs Couchbase up (it loads the full context)
-./gradlew test --tests '*CouchbaseFtsDemoApplicationTests.contextLoads'   # single test
+./gradlew test                        # PlaceSearchIntegrationTest: own Couchbase via
+                                      # Testcontainers, 1k documents, ~75s, no prerequisites
+./gradlew smokeTest                   # FullDatasetSmokeTest against the running instance and
+                                      # its 20k documents, ~5s; skips if :8091 is not up
+./gradlew test --tests '*PlaceSearchIntegrationTest.textSearch'   # single test
 
 # see the generated N1QL
 ./gradlew bootRun --args="--logging.level.zoli.couchbaseftsdemo.search=DEBUG"
@@ -44,11 +46,14 @@ Requires a **JDK 25**; the toolchain has no auto-provisioning, so the build fail
 
 Seeding 20k documents takes seconds, but **FTS indexing them takes ~3-6 minutes** afterwards.
 Searches return partial results until `…/api/index/<name>/count` reaches 20000 — do not
-conclude a query is broken before checking that. Even once it does, give it a moment:
-immediately after the count settles, `SEARCH_SCORE()` was observed missing on ~6 of 10 rows
-for one query, and consistently populated on every rerun seconds later. Re-measure before
-treating a score anomaly as a bug. A full `down -v` → working state cycle is ~10 minutes, so
-prefer re-running `couchbase-init` over wiping the volume.
+conclude a query is broken before checking that. A full `down -v` → working state cycle is
+~10 minutes, so prefer re-running `couchbase-init` over wiping the volume.
+
+**Never judge a missing `SEARCH_SCORE()` from a single run.** When `q` and `lat`/`lon` are
+combined, two FTS scans intersect and the first execution of a query shape can return rows
+with no score at all; repeating the identical query then returns every score (measured on
+unchanged data: 44/44 missing then 0, another term 23/37 then 0, a third 0 straight away).
+A single text scan does not do this. Re-run before investigating.
 
 ## Architecture
 
@@ -107,8 +112,16 @@ the scan operators the query service actually chose.
 
 ## Verifying changes
 
-The app talks to a real Couchbase; there is no meaningful test double. When changing search
-behaviour, check both correctness and the plan:
+`./gradlew test` is self-contained and is the first thing to run; `smokeTest` adds the
+assertions that only the full 20k set can make (per-city geo isolation, plan-vs-claim for
+every filter combination). Both assert on `explain=true` output, so a change that quietly
+stops using an index fails the build rather than just getting slower.
+
+Watch the dataset size in `PlaceSearchIntegrationTest`: 20 cities × 20 categories divides
+a small corpus fast, and an over-narrow filter combination silently returns zero rows,
+which reads as a failure of whatever the test meant to prove.
+
+For ad-hoc checks against the running app:
 
 ```bash
 curl -s 'localhost:8080/api/places/search?minRating=4.5&explain=true' | jq '.expectedIndexes, .plan'

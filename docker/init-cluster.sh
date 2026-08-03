@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Brings a fresh Couchbase node up to "empty collection ready to use": cluster, bucket,
-# scope, collection. Indexes and data are the application's job - see CouchbaseProvisioner
-# and PlaceDataSeeder - so that starting the app against any prepared bucket is enough.
-# Every step is idempotent; re-running this is safe.
+# Brings a fresh Couchbase node up to an empty bucket - nothing more. The scope, the
+# collection, the indexes and the data are the application's job (CouchbaseProvisioner and
+# PlaceDataSeeder), which is what lets the same code path work against a Testcontainers
+# instance in the tests. Every step is idempotent; re-running this is safe.
 
 HOST="${COUCHBASE_HOST:-couchbase}"
 USER="${COUCHBASE_ADMINISTRATOR_USERNAME}"
 PASS="${COUCHBASE_ADMINISTRATOR_PASSWORD}"
 BUCKET="${COUCHBASE_BUCKET}"
-SCOPE="${COUCHBASE_SCOPE}"
-COLLECTION="${COUCHBASE_COLLECTION}"
 
 CLUSTER="${HOST}:8091"
 
@@ -56,28 +54,4 @@ else
   echo "Bucket '${BUCKET}' already exists."
 fi
 
-# The CLI has no "if not exists" flag, so an already-present scope/collection comes
-# back as an error - treat that specific one as success rather than noise.
-ensure() {
-  local label="$1"
-  shift
-  local output
-  if output=$("$@" 2>&1); then
-    echo "  ${label}: created"
-  elif echo "${output}" | grep -qi "already exists"; then
-    echo "  ${label}: already exists"
-  else
-    echo "  ${label}: FAILED -> ${output}"
-    return 1
-  fi
-}
-
-echo "Ensuring scope '${SCOPE}' and collection '${COLLECTION}'..."
-ensure "scope ${SCOPE}" couchbase-cli collection-manage \
-  --cluster "${CLUSTER}" --username "${USER}" --password "${PASS}" \
-  --bucket "${BUCKET}" --create-scope "${SCOPE}"
-ensure "collection ${SCOPE}.${COLLECTION}" couchbase-cli collection-manage \
-  --cluster "${CLUSTER}" --username "${USER}" --password "${PASS}" \
-  --bucket "${BUCKET}" --create-collection "${SCOPE}.${COLLECTION}"
-
-echo "Couchbase is ready. Start the application to create indexes and seed data."
+echo "Couchbase is ready. Start the application to create the collection, indexes and data."
