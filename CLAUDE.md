@@ -19,6 +19,11 @@ docker compose up -d                  # server + one-shot idempotent init contai
 docker compose up couchbase-init      # re-run init alone (safe, reports "already exists")
 docker compose down -v                # wipe everything including the data volume
 
+# six nodes, three of them search-only, on static bridge IPs (no published ports, so it
+# coexists with the single-node stack). Console: http://172.28.0.11:8091
+docker compose -f docker-compose.cluster.yml up -d
+docker compose -f docker-compose.cluster.yml down -v
+
 cd couchbase-fts-demo
 ./gradlew bootRun                     # seeds on startup, then serves :8080
 ./gradlew compileJava
@@ -107,9 +112,13 @@ and index names from `SearchProperties` and the expected document count from
 `app.provision.fts.index-partitions` / `.num-replicas` override the `planParams` of FTS
 indexes **at creation time only**. The JSON files say one partition, no replica, which puts
 the whole index on a single search node - correct here, wrong on a cluster where several
-nodes run the search service. Multi-node distribution itself is untested in this repo (the
-dev cluster is a single node); what is tested is that the configured value reaches the
-server (`PlaceSearchIntegrationTest.ftsPlanParamsAreApplied`).
+nodes run the search service. `PlaceSearchIntegrationTest.ftsPlanParamsAreApplied` asserts the
+configured value reaches the server; `docker-compose.cluster.yml` is there to check the rest
+by hand. Measured on it: 3 indexes x 3 partitions x 2 copies = 18 pindexes, six per search
+node. **Do not describe one replica as high availability** - stopping a search node made
+searches fail outright (HTTP 500, index count 20000 -> 13326) until a hard failover promoted
+the replicas. See docs/n1ql-fts-queries.md 0b for the full comparison; every query rule
+reproduced on the cluster within noise.
 
 ## Query-planner constraints (do not "clean these up")
 

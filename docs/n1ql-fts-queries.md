@@ -5,7 +5,8 @@ A working guide to driving Couchbase Full Text Search from inside SQL++ (N1QL) w
 up cold, and structured so it can prime an AI agent during spec-driven development.
 
 **Provenance.** Every number and behaviour below was measured on Couchbase Server **8.0.2**
-Enterprise (single node, Docker) with Java SDK 3.11.3 and Spring Boot 4.1, against a
+Enterprise (Docker) with Java SDK 3.11.3 and Spring Boot 4.1, on a single node and then
+re-run on a six-node cluster with the search service on three of them (§0b), against a
 collection of 20 000 JSON documents averaging ~5.3 KB. The same suite was first run on
 7.6.11; §0 lists what changed between the two, which is also the best evidence for how much
 of this is version-specific. Behaviour that depends on the query planner is version- and
@@ -30,6 +31,46 @@ Everything else reproduced within noise, including the two behaviours that cost 
 find: a parameterised geo query still falls back to `PrimaryScan3` (818 ms vs 7 ms), and the
 GSI joining an `IntersectScan` still strips `SEARCH_SCORE()` from most rows (12–50 of 50
 across five queries).
+
+## 0b. What a multi-node cluster changes
+
+The rules were established on a single node, so they were re-run on a **six-node cluster**:
+three nodes running data + index + query, three running **only** search, one bucket replica,
+and every FTS index at three partitions with one replica (18 pindexes, evenly spread six per
+search node). `docker-compose.cluster.yml` builds it.
+
+**Nothing about the rules changed.** Every measurement landed within noise of the single-node
+numbers, including the ones that matter most:
+
+| | single node | 6 nodes, FTS on 3 |
+| --- | --- | --- |
+| parameterised geo query (Rule 1) | 820 ms → `PrimaryScan3` | 836 ms → `PrimaryScan3` |
+| inlined geo query | 7 ms | 18 ms |
+| parameterised `LIMIT` (Rule 2) | 362 ms | 367 ms |
+| GSI in the intersect, no hint (Rule 3) | 12–50 of 50 rows unscored | **50 of 50 unscored**, 8 runs |
+| two `SEARCH()`, 30 km (Rule 4) | 492 ms | 363 ms |
+| two `SEARCH()`, 500 km | 2626 ms | 2730 ms |
+| combined index, one `SEARCH()` | 28 ms | 33 ms |
+| `USE KEYS ARRAY_INTERSECT` (Rule 5) | 13 ms | 12 ms |
+| `rating` only via its own index (Rule 6) | 7 ms | 7 ms |
+
+So the per-document re-check of Rule 4 is not a single-node artefact, and distributing the
+index over three nodes does not dilute it — the work is per surviving document, wherever the
+partitions live.
+
+**What partitions and replicas actually buy.** Verified by stopping one search node:
+
+| | result |
+| --- | --- |
+| 3 search nodes up | searches answer in ~20 ms, index count 20000 |
+| one node stopped, **no failover** | **searches fail** (HTTP 500); index count drops to 13326, i.e. the partitions on the dead node are simply missing |
+| after `couchbase-cli failover --hard` | searches answer again in ~20 ms, count back to 20000, replicas promoted (6 pindexes on each surviving node) |
+
+So `numReplicas: 1` buys **recoverability**, not transparent availability: until the node is
+failed over, queries against that index fail rather than returning partial results. Whether
+that window is seconds or minutes is a cluster setting, not an index setting — the default
+auto-failover timeout is 120 s with `maxCount: 1`. Plan for the gap, and do not read "one
+replica" as "no outage".
 
 ---
 
@@ -396,9 +437,11 @@ Key points for an index that `SEARCH()` can use from N1QL, in the JSON definitio
 - **`docvalues: true`** where you may want to sort or facet on the field later.
 - **`planParams` decide where the index lives.** `indexPartitions` is what spreads an index
   across the nodes running the search service; the default of 1 puts all of it on one node
-  regardless of how many there are, and `numReplicas: 0` means losing that node loses the
-  index until it is rebuilt. A definition exported from a single-node dev cluster carries
-  those defaults, so treat them as environment configuration and override them per
+  regardless of how many there are. Measured on six nodes: 3 indexes × 3 partitions × 2
+  copies = 18 pindexes, six on each of the three search nodes. `numReplicas: 0` means losing
+  that node loses the index until it is rebuilt — and `1` means losing it fails queries until
+  the node is failed over (§0b). A definition exported from a single-node dev cluster carries
+  the single-node defaults, so treat them as environment configuration and override them per
   deployment rather than shipping one file per cluster size.
 - **Keep the mapping as small as the queries allow.** Beyond index size, the mapping sets the
   price of a re-check when one is forced (Rule 4): a mapping covering a long description and

@@ -303,6 +303,30 @@ Both cost memory on the search nodes — and FTS is memory-hungry while building
 note above about the quota). Left unset, the JSON values apply, so the local setup is
 unchanged.
 
+Measured on the six-node cluster below: 3 indexes × 3 partitions × 2 copies = 18 pindexes,
+evenly spread six per search node. One caveat worth knowing before relying on the replica —
+stopping a search node made searches **fail** (HTTP 500) rather than degrade, and the index
+count dropped to 13 326 of 20 000; a `couchbase-cli failover --hard` promoted the replicas
+and restored both within seconds. A replica is recoverability, not a seamless failover.
+
+### A local multi-node cluster
+
+`docker-compose.cluster.yml` starts six nodes on static bridge IPs — three data/index/query,
+three search-only — so the placement claims above can be checked rather than assumed. It
+publishes no ports and does not collide with the single-node stack; both can run at once.
+
+```bash
+docker compose -f docker-compose.cluster.yml up -d       # ~2 min incl. rebalance
+COUCHBASE_CONNECTION_STRING=couchbase://172.28.0.11,172.28.0.12,172.28.0.13 \
+  COUCHBASE_FTS_INDEX_PARTITIONS=3 COUCHBASE_FTS_NUM_REPLICAS=1 \
+  ./gradlew bootRun --args="--server.port=8090"
+./gradlew smokeTest -Pcouchbase.connectionString=couchbase://172.28.0.11,172.28.0.12,172.28.0.13
+docker compose -f docker-compose.cluster.yml down -v
+```
+
+Console on <http://172.28.0.11:8091>. Host-to-container IPs work on Linux; elsewhere the
+nodes need published ports and alternate-address configuration.
+
 The override is applied **at creation only**. Repartitioning an existing index rebuilds it
 from scratch, which is not a decision a startup hook should make on its own; change it in
 the console, or drop the index and restart.

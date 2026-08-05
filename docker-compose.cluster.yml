@@ -1,0 +1,97 @@
+# A six-node cluster on one machine, for the questions a single node cannot answer:
+# does an FTS index actually spread over the search nodes, and does anything about the
+# query rules change when it does.
+#
+#   3 x data,index,query   (172.28.0.11-13)
+#   3 x search only        (172.28.0.14-16)
+#
+# Static container IPs, no published ports: on Linux the host reaches the bridge network
+# directly, so every node is addressable on its own 8091/8093/8094/11210 and nothing
+# collides with the single-node stack in docker-compose.yml. Both can run side by side.
+#
+#   docker compose -f docker-compose.cluster.yml up -d
+#   COUCHBASE_CONNECTION_STRING=couchbase://172.28.0.11,172.28.0.12,172.28.0.13 \
+#     COUCHBASE_FTS_INDEX_PARTITIONS=3 COUCHBASE_FTS_NUM_REPLICAS=1 \
+#     ./gradlew bootRun --args="--server.port=8090"
+#   docker compose -f docker-compose.cluster.yml down -v
+#
+# Console: http://172.28.0.11:8091
+
+x-node: &node
+  image: couchbase/server:8.0.2
+  networks: [cbnet]
+  ulimits:
+    nofile: { soft: 40960, hard: 40960 }
+  healthcheck:
+    # No -f: /pools answers 401 once the cluster is initialised and 200 before, and
+    # either way a response means the node is up.
+    test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://localhost:8091/pools"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+    start_period: 20s
+
+services:
+  cb1:
+    <<: *node
+    container_name: cbc-1
+    networks: { cbnet: { ipv4_address: 172.28.0.11 } }
+    volumes: [cb1-data:/opt/couchbase/var]
+  cb2:
+    <<: *node
+    container_name: cbc-2
+    networks: { cbnet: { ipv4_address: 172.28.0.12 } }
+    volumes: [cb2-data:/opt/couchbase/var]
+  cb3:
+    <<: *node
+    container_name: cbc-3
+    networks: { cbnet: { ipv4_address: 172.28.0.13 } }
+    volumes: [cb3-data:/opt/couchbase/var]
+  cb4:
+    <<: *node
+    container_name: cbc-4
+    networks: { cbnet: { ipv4_address: 172.28.0.14 } }
+    volumes: [cb4-data:/opt/couchbase/var]
+  cb5:
+    <<: *node
+    container_name: cbc-5
+    networks: { cbnet: { ipv4_address: 172.28.0.15 } }
+    volumes: [cb5-data:/opt/couchbase/var]
+  cb6:
+    <<: *node
+    container_name: cbc-6
+    networks: { cbnet: { ipv4_address: 172.28.0.16 } }
+    volumes: [cb6-data:/opt/couchbase/var]
+
+  cluster-init:
+    image: couchbase/server:8.0.2
+    networks: [cbnet]
+    depends_on:
+      cb1: { condition: service_healthy }
+      cb2: { condition: service_healthy }
+      cb3: { condition: service_healthy }
+      cb4: { condition: service_healthy }
+      cb5: { condition: service_healthy }
+      cb6: { condition: service_healthy }
+    environment:
+      COUCHBASE_ADMINISTRATOR_USERNAME: ${COUCHBASE_ADMINISTRATOR_USERNAME:-admin}
+      COUCHBASE_ADMINISTRATOR_PASSWORD: ${COUCHBASE_ADMINISTRATOR_PASSWORD:-password123}
+      COUCHBASE_BUCKET: ${COUCHBASE_BUCKET:-demo}
+    volumes:
+      - ./docker/init-cluster-multinode.sh:/init/init-cluster-multinode.sh:ro
+    entrypoint: ["/bin/bash", "/init/init-cluster-multinode.sh"]
+    restart: "no"
+
+networks:
+  cbnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  cb1-data:
+  cb2-data:
+  cb3-data:
+  cb4-data:
+  cb5-data:
+  cb6-data:
