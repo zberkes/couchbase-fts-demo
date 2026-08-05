@@ -45,7 +45,7 @@ class PlaceSearchIntegrationTest {
 
     @Container
     static final CouchbaseContainer COUCHBASE = new CouchbaseContainer(
-            DockerImageName.parse("couchbase/server:7.6.11"))
+            DockerImageName.parse("couchbase/server:8.0.2"))
             .withCredentials("admin", "password123")
             .withBucket(new BucketDefinition("demo").withQuota(256).withPrimaryIndex(false))
             .withEnabledServices(CouchbaseService.KV, CouchbaseService.QUERY,

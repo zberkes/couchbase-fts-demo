@@ -57,10 +57,13 @@ a restart ~0.2 s. Turn either off with `app.provision.enabled` / `app.seed.enabl
 
 Web console: <http://localhost:8091> (`admin` / `password123`).
 
-**FTS indexing of the 20k documents takes a few more minutes after seeding returns**, and
-there are three indexes to build. Until it finishes, searches return partial results. Check
+**FTS indexing of the 20k documents takes ~2 more minutes after seeding returns**, across
+all three indexes. Until it finishes, searches return partial results. Check
 `curl -u admin:password123 localhost:8094/api/index/places_text_idx/count` (and
 `places_geo_idx`, `places_combined_idx`) before concluding anything is wrong.
+
+If a count stops climbing and stays there, the FTS memory quota is too small — see
+`docker/init-cluster.sh`, which sets 1024 MB for exactly this reason.
 
 ## Data model
 
@@ -142,26 +145,30 @@ The rules below are specific to this codebase. For the general technique — how
 `SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
 checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
 
-Six non-obvious things, all measured on this dataset. All but the fourth are handled in
+Six non-obvious things, all measured on this dataset on **Couchbase 8.0.2** (and first
+found on 7.6.11 — [docs/n1ql-fts-queries.md §0](docs/n1ql-fts-queries.md) lists the two
+details that moved between the versions). All but the fourth are handled in
 `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
 
 **1. A parameterised geo query silently disables the geo index.** The planner reads the
 FTS query object at plan time to decide whether the geo index applies. Passed as a named
 parameter it cannot, so it falls back to `PrimaryScan3` over all 20k documents — and no
 `USE INDEX` hint overrides that. Inlining the geo query object took a 2 km search from
-**777 ms to 6 ms**. It is inlined from range-checked finite doubles and a regex-validated
+**820 ms to 7 ms**. It is inlined from range-checked finite doubles and a regex-validated
 distance, so nothing user-controlled reaches the statement text. The *text* query stays a
 bound parameter: it is arbitrary user input, and it gets pushed down correctly anyway.
 
 **2. A parameterised `LIMIT` is never pushed into the FTS scan.** The search service then
 returns every match and the query service fetches and sorts all of them before throwing
-the tail away: **359 ms vs 19 ms** for a 992-hit term. `LIMIT`/`OFFSET` are therefore
+the tail away: **355 ms vs 20 ms** for a 978-hit term. `LIMIT`/`OFFSET` are therefore
 emitted as validated integer literals.
 
 **3. Letting the GSI join the intersect loses `SEARCH_SCORE()`.** With a text search plus
-a `category` filter the planner builds an `IntersectScan` over the FTS index *and*
-`idx_places_category_rating`, and every row contributed by the GSI comes back with
-`score` MISSING — 48 of 50 rows in one measurement, which quietly breaks `sort=score`.
+`category` and `rating` filters the planner builds an `IntersectScan` over the FTS index
+*and* `idx_places_category_rating`, and rows contributed by the GSI come back with `score`
+MISSING — **12 to 50 of 50 rows** across five queries on 8.0.2 (48 of 50 on 7.6.11), which
+quietly breaks `sort=score`. It is not stable enough to predict: the same query returned 50
+missing three times and 40 the fourth.
 Pinning the scan with `USE INDEX (... USING FTS)` when a text search is present restores
 full score coverage; category/rating become post-filters. Queries *without* a text search
 are deliberately left unhinted so they can still use the GSI.
@@ -172,27 +179,31 @@ intersect; that is note 5.
 
 **4. `rating` alone could not use the composite index.** `idx_places_category_rating` is
 `(category, rating)`, so a rating-only filter has no usable prefix and the planner went
-to `PrimaryScan3` over all 20k documents — **214 ms**, against 3–6 ms once a `category`
+to `PrimaryScan3` over all 20k documents — **183 ms**, against 3–5 ms once a `category`
 predicate let it use the composite index. That is what `idx_places_rating` is for: the
-same filter is now **8 ms**. Adding it did not perturb the other plans; `category` and
+same filter is now **7 ms**. (Re-verified on 8.0.2 by dropping the index and reading the
+plan, not by assuming.) Adding it did not perturb the other plans; `category` and
 `category + rating` still take the composite index.
 
 **5. Two `SEARCH()` calls on one keyspace cost an order of magnitude.** `q` plus `lat`/`lon`
 used to emit two `SEARCH()` calls against the two FTS indexes. That forces an
 `IntersectScan`, and the planner then re-checks *both* `search()` predicates in a `Filter`
 after the `Fetch` — which means rebuilding each surviving document in memory per index
-mapping. The cost tracks the size of the intersection, not the number of hits (5 rows 39 ms,
-15 rows 153 ms, 43 rows 507 ms), and `LIMIT` does not help: `limit=1` cost the same 510 ms
-as `limit=20`. A *single* FTS scan never pays this — the `Filter` still names the `search()`
-but the check is skipped, so 1020 fetched rows cost 369 ms, i.e. 0.36 ms each.
+mapping. The cost tracks the size of the intersection, not the number of hits (5 rows 45 ms,
+21 rows 381 ms, 46 rows 492 ms, 167 rows 2.7 s). A *single* FTS scan never pays this — the
+`Filter` still names the `search()` but the check is skipped, so 978 fetched rows cost
+349 ms, i.e. 0.36 ms each. On 8.0.2 a `LIMIT` below the intersection size does get pushed
+into the scan (`limit=1` 7 ms, `limit=20` 16 ms), but any `ORDER BY` — which this API always
+emits — brings the full 478 ms back, so it does not rescue the shape.
 
 `places_combined_idx` holds the text fields **and** the geopoint, so that case is now one
-`SEARCH()` with a `conjuncts` query: **510 ms → 30 ms**, same 21 results. The geo conjunct is
+`SEARCH()` with a `conjuncts` query: **494 ms → 28 ms**, same results. The geo conjunct is
 still inlined (note 1) while `$ftsText` stays a bound parameter inside the inlined object —
 the planner only needs to see the geo half to pick the index. The old two-scan path also lost
-`SEARCH_SCORE()` non-deterministically on the first execution of a query shape (44 of 44
-missing then 0; another term 23 of 37 then 0; a third 0 straight away); with a single scan
-that cannot happen, so `sort=score` is now reliable on every path.
+`SEARCH_SCORE()` non-deterministically on the first execution of a query shape on 7.6.11
+(44 of 44 missing then 0; another term 23 of 37 then 0; a third 0 straight away). That did
+not reproduce on 8.0.2 in 14 fresh shapes — but with a single scan it cannot happen at all,
+so `sort=score` is reliable on every path regardless of version.
 
 **6. Without a score, intersecting id lists beats searching at all.** `sort=rating` or
 `sort=name` with `q` *and* `lat`/`lon` does not search the combined index. It puts each
@@ -206,32 +217,32 @@ SELECT … FROM `demo`.`app`.`documents` AS p USE KEYS ARRAY_INTERSECT(txt, geo)
 WHERE p.category = $category AND p.rating >= $minRating ORDER BY p.rating DESC LIMIT 20
 ```
 
-Same 21 documents, **13 ms** — and no third index is involved. Each subquery is *covered*
-(`cover(search(…))` in the plan), so producing 1020 and 976 ids costs ~5 ms each and touches
-no documents; only the intersection is fetched. It holds up as the sets grow — 143-row
-intersection: 21 ms against 2714 ms for the two-`SEARCH()` version.
+Same 45 documents, **13 ms** — and no third index is involved. Each subquery is *covered*
+(`cover(search(…))` in the plan), so producing 978 and 1006 ids costs ~5 ms each and touches
+no documents; only the intersection is fetched. It holds up as the sets grow — 147-row
+intersection: 16 ms against 2626 ms for the two-`SEARCH()` version.
 
 What it costs is the score: the search lives in a subquery, so `SEARCH_SCORE()` has nothing
 to refer to and `score` comes back `null`. That is why `sort=score` — the default — stays on
 the combined index. `category`/`rating` deliberately remain ordinary predicates rather than a
-third intersected id list: that only wins when the predicate is selective (`category`, 79 ms
-vs 86 ms on a 1020-row intersection) and loses when it is not (`rating >= 3.5`, 7759 ids,
-32 ms vs 13 ms).
+third intersected id list: that is a wash when the predicate is selective (`category`, 72 ms
+vs 73 ms on a 978-row intersection) and loses when it is not (`rating >= 3.5`, 7816 ids,
+26 ms vs 14 ms).
 
-### Rough timings (20k docs, `limit=50`, warm)
+### Rough timings (Couchbase 8.0.2, 20k docs, `limit=50`, warm)
 
 | query | time |
 | --- | --- |
-| `category` (+ `rating`) | ~6 ms |
-| geo 2 km | ~7 ms |
-| `rating` only | ~8 ms |
+| `category` (+ `rating`) | ~4 ms |
+| geo 2 km | ~5 ms |
+| `rating` only | ~7 ms |
 | text + geo (+ filters), `sort=rating` — id intersect | ~13 ms |
-| text only | ~18 ms |
-| text + geo (+ filters), `sort=score` — combined index | ~30 ms |
-| geo 25 km (~1000 matches) | ~145 ms |
-| no filters at all (primary scan + sort) | ~300 ms |
-| text + `category` + `rating` | ~350 ms |
-| ~~text + geo, two intersecting indexes~~ | ~~~510 ms~~ (see note 5) |
+| text only | ~16 ms |
+| text + geo (+ filters), `sort=score` — combined index | ~28 ms |
+| geo 25 km (~1000 matches) | ~130 ms |
+| no filters at all (primary scan + sort) | ~180 ms |
+| text + `category` + `rating` | ~346 ms |
+| ~~text + geo, two intersecting indexes~~ | ~~~494 ms~~ (see note 5) |
 
 The slower rows are inherent to this split: once N1QL post-filters an FTS result set, the
 `LIMIT` can no longer be pushed into the scan, so the engine fetches the matches it needs

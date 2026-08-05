@@ -45,18 +45,24 @@ Requires a **JDK 25**; the toolchain has no auto-provisioning, so the build fail
 
 ## Timing expectations
 
-Seeding 20k documents takes seconds, but **FTS indexing them takes ~3-6 minutes per index**
-afterwards, and there are three. Searches return partial results until
-`…/api/index/<name>/count` reaches 20000 for all of them — do not conclude a query is broken
-before checking that. A full `down -v` → working state cycle is ~15 minutes, so prefer
-re-running `couchbase-init` over wiping the volume.
+Seeding 20k documents takes ~7 seconds; **FTS then needs ~2 minutes** to index them into all
+three indexes. Searches return partial results until `…/api/index/<name>/count` reaches 20000
+for all of them — do not conclude a query is broken before checking that. A full `down -v` →
+working state cycle is ~5 minutes.
+
+**If a count freezes short of 20000, it is the FTS memory quota, not a bug.** 512 MB is not
+enough to build the three indexes at once: the herder gets 2/3 of it, starts throttling, and
+the counts stop (measured: stuck at ~17000 indefinitely, the only trace being `indexing over
+indexQuota` in `/opt/couchbase/var/lib/couchbase/logs/fts.log`). `docker/init-cluster.sh`
+therefore sets `--cluster-fts-ramsize 1024`. Steady state afterwards is ~220 MB, so do not
+"optimise" it back down based on the finished size.
 
 **Never judge a missing `SEARCH_SCORE()` from a single run** on any query shape that puts two
-FTS scans into an `IntersectScan`: the first execution can return rows with no score at all,
-and repeating the identical query then returns every score (measured on unchanged data:
-44/44 missing then 0, another term 23/37 then 0, a third 0 straight away). A single FTS scan
-never does this, which is why the search service avoids the intersect entirely (see the
-combined index below).
+FTS scans into an `IntersectScan`: on 7.6.11 the first execution could return rows with no
+score at all, with a repeat then returning every score (44/44 missing then 0, another term
+23/37 then 0, a third 0 straight away). It did not reproduce on 8.0.2 in 14 fresh shapes, but
+a single FTS scan never does it at all, which is why the search service avoids the intersect
+entirely (see the combined index below).
 
 ## Architecture
 
@@ -99,27 +105,29 @@ dataset; the comments in the file record the numbers, and README.md explains the
 
 - **The geo query object is inlined, not parameterised.** The planner inspects it at plan
   time to decide the geo index applies; as a parameter it falls back to `PrimaryScan3` over
-  the whole collection and no `USE INDEX` hint overrides that (777ms → 6ms). Safe only
+  the whole collection and no `USE INDEX` hint overrides that (820ms → 7ms). Safe only
   because lat/lon are range-checked finite doubles and `distance` is regex-validated.
 - **The text query stays a bound parameter.** It is arbitrary user input and must never
   reach the statement text; it is pushed down correctly anyway.
 - **`LIMIT`/`OFFSET` are integer literals.** A parameterised `LIMIT` is not pushed into the
   FTS scan, so every match gets fetched and sorted before the tail is discarded
-  (359ms → 19ms).
+  (355ms → 20ms).
 - **`USE INDEX (... USING FTS)` is added when a text search is present.** Otherwise the GSI
   joins the `IntersectScan` and `SEARCH_SCORE()` comes back MISSING for the rows it
-  contributed (48 of 50 in one measurement), silently breaking `sort=score`. Queries with no
+  contributed (12-50 of 50 across five queries), silently breaking `sort=score`. Queries with no
   text search are deliberately left unhinted so they can still use the GSI.
 - **`idx_places_rating` exists because `rating` is the second column** of
-  `idx_places_category_rating` and so has no usable prefix on its own (214ms → 8ms).
+  `idx_places_category_rating` and so has no usable prefix on its own (183ms → 7ms).
 - **`q` + `lat`/`lon` never emits two `SEARCH()` calls.** Two searches on the same alias force
   an `IntersectScan`, after which the planner re-checks both `search()` predicates in a
   `Filter` below the `Fetch` — rebuilding every surviving document in memory per index
-  mapping. Cost tracks the intersection size, not the hit count (5/15/43 rows →
-  39/153/507ms), and `LIMIT` does not help. Restoring that shape is the single most expensive
-  change you can make here. Instead, `usesKeyIntersect()` picks between two shapes:
+  mapping. Cost tracks the intersection size, not the hit count (5/21/46/167 rows →
+  45/381/492/2689ms). A `LIMIT` below the intersection size is pushed down on 8.0.2, but the
+  `ORDER BY` this service always emits brings the full cost back. Restoring that shape is the
+  single most expensive change you can make here. Instead, `usesKeyIntersect()` picks between
+  two shapes:
   - `sort=score` (the default) → one `SEARCH()` with a `conjuncts` query against
-    `places_combined_idx`: 510ms → **30ms**, scores intact.
+    `places_combined_idx`: 494ms → **28ms**, scores intact.
   - `sort=rating`/`name` → `WITH` id subqueries + `USE KEYS ARRAY_INTERSECT`: **13ms**, no
     third index needed, but `score` is `null` because the search sits in a subquery.
   Both return the same documents; the tests assert that.

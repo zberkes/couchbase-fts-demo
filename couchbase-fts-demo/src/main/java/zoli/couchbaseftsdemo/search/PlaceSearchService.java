@@ -121,7 +121,7 @@ public class PlaceSearchService {
         // Literals, not parameters: a parameterised LIMIT cannot be pushed down into the
         // FTS index scan, so the search service hands back every match and the query
         // service fetches and sorts all of them before discarding the tail (measured:
-        // 359ms vs 19ms for a 992-hit term). Both values are validated ints.
+        // 355ms vs 20ms for a 978-hit term). Both values are validated ints.
         statement.append(" LIMIT ").append(criteria.limit())
                 .append(" OFFSET ").append(criteria.offset());
         return statement.toString();
@@ -148,7 +148,7 @@ public class PlaceSearchService {
      * sits alone in its own subquery, so neither pays the per-document re-check that an
      * {@code IntersectScan} forces (Rule 4 of docs/n1ql-fts-queries.md), and the outer
      * statement only reads the documents that survived. Measured against the same query
-     * through the combined index: 13ms vs 30ms, and vs the two-SEARCH() intersect: 506ms.
+     * through the combined index: 13ms vs 28ms, and vs the two-SEARCH() intersect: 494ms.
      * <p>
      * The price is the score, which is why {@code sort=score} - the default - keeps the
      * combined index instead.
@@ -162,8 +162,8 @@ public class PlaceSearchService {
      * the two FTS sides: category/rating stay ordinary predicates on the fetched documents.
      * A third, GSI-backed CTE intersected alongside them works and keeps the fetch down to
      * the final rows, but only pays off when the predicate is selective - {@code category}
-     * on a 1020-row intersection was 79ms against 86ms, while {@code rating >= 3.5} (7759
-     * ids, no narrowing) made the same query 32ms instead of 13ms. The service cannot know
+     * on a 978-row intersection was 72ms against 73ms, while {@code rating >= 3.5} (7816
+     * ids, no narrowing) made the same query 26ms instead of 14ms. The service cannot know
      * the selectivity, so it does not gamble.
      */
     private String idSetCtes(SearchCriteria criteria) {
@@ -184,10 +184,10 @@ public class PlaceSearchService {
      * both {@code search()} predicates in a {@code Filter} after the {@code Fetch} - once
      * per surviving document, by rebuilding that document in memory according to each
      * index mapping. A single scan skips that step entirely. The cost scales with the
-     * size of the intersection, not with the number of hits: 5 rows 39ms, 15 rows 153ms,
-     * 43 rows 507ms (~11ms per row, of which ~10ms is the text mapping - description plus
-     * every review, all fed into the {@code _all} composite field). The same query as one
-     * conjunction over the combined index is <b>30ms</b>. Sorting by score gets more
+     * size of the intersection, not with the number of hits: 5 rows 45ms, 21 rows 381ms,
+     * 46 rows 492ms, 167 rows 2689ms (~11ms per row, of which ~10ms is the text mapping -
+     * description plus every review, all fed into the {@code _all} composite field). The
+     * same query as one conjunction over the combined index is <b>28ms</b>. Sorting by score gets more
      * reliable too: the missing-{@code SEARCH_SCORE()}-on-first-execution behaviour comes
      * from the intersect, so it cannot happen on this path.
      */
@@ -229,7 +229,7 @@ public class PlaceSearchService {
      * The geo query has to be an inline literal, not a named parameter. The planner reads
      * the query object at plan time to decide the geo FTS index applies; hand it a
      * parameter and it silently falls back to a full PrimaryScan over the whole collection
-     * instead (measured: 777ms vs 6ms), and no USE INDEX hint talks it out of that.
+     * instead (measured: 820ms vs 7ms), and no USE INDEX hint talks it out of that.
      * Inlining is safe here because lat/lon are range-checked finite doubles and distance
      * is regex-validated, so neither can carry a quote. Double.toString() is
      * locale-independent and always emits valid JSON.
@@ -335,9 +335,10 @@ public class PlaceSearchService {
     /**
      * Without a hint the planner happily builds an IntersectScan over the FTS indexes
      * <em>and</em> the category/rating GSI - and then SEARCH_SCORE() comes back MISSING
-     * for every row the GSI contributed (measured: 48 of 50 rows for a text search
-     * combined with a category filter). Pinning the scan to the FTS indexes keeps the
-     * scores intact, and leaves category/rating as ordinary post-filters. Only worth
+     * for the rows the GSI contributed (measured on 8.0.2: 12 to 50 of 50 rows across five
+     * text searches combined with category and rating filters, and not stable enough to
+     * predict - the same query gave 50, 50, 50, 40 over four runs). Pinning the scan to the
+     * FTS indexes keeps the scores intact, and leaves category/rating as post-filters. Only worth
      * doing when a text search actually ran, since that is the only case with a score;
      * a pure category/rating query is left alone so it can use the GSI.
      */

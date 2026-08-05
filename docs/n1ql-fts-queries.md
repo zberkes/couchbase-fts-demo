@@ -4,11 +4,32 @@ A working guide to driving Couchbase Full Text Search from inside SQL++ (N1QL) w
 `SEARCH()`, while keeping ordinary predicates on GSI. Written for a developer picking this
 up cold, and structured so it can prime an AI agent during spec-driven development.
 
-**Provenance.** Every number and behaviour below was measured on Couchbase Server 7.6.11
+**Provenance.** Every number and behaviour below was measured on Couchbase Server **8.0.2**
 Enterprise (single node, Docker) with Java SDK 3.11.3 and Spring Boot 4.1, against a
-collection of 20 000 JSON documents averaging ~5.3 KB. Behaviour that depends on the query
-planner is version- and statistics-sensitive: treat the *rules* as durable and the
-*numbers* as illustrative, and re-verify with `EXPLAIN` on your own data. §8 says how.
+collection of 20 000 JSON documents averaging ~5.3 KB. The same suite was first run on
+7.6.11; §0 lists what changed between the two, which is also the best evidence for how much
+of this is version-specific. Behaviour that depends on the query planner is version- and
+statistics-sensitive: treat the *rules* as durable and the *numbers* as illustrative, and
+re-verify with `EXPLAIN` on your own data. §8 says how.
+
+## 0. What changed between 7.6.11 and 8.0.2
+
+Every rule below was re-measured on 8.0.2 after being established on 7.6.11. **All seven
+rules still hold.** Two details moved, both inside Rule 4:
+
+| | 7.6.11 | 8.0.2 |
+| --- | --- | --- |
+| `LIMIT` on a two-`SEARCH()` `IntersectScan` | not pushed down — `LIMIT 1` cost the same as `LIMIT 20` (both ~510 ms) | pushed down while the limit stays *below* the intersection size: `LIMIT 1` 7 ms, `LIMIT 20` 16 ms, `LIMIT 45` (= all matches) 481 ms |
+| `SEARCH_SCORE()` missing on the first execution of a two-scan shape | reproduced on 2 of 3 fresh query shapes (44/44 and 23/37 rows) | **did not reproduce** in 14 fresh shapes — every row scored on the first run |
+
+The `LIMIT` change is smaller than it looks: any `ORDER BY`, and any `COUNT(*)`, still forces
+the whole intersection (478 ms and 481 ms measured), and a real query almost always sorts.
+Rule 4's advice is unchanged.
+
+Everything else reproduced within noise, including the two behaviours that cost the most to
+find: a parameterised geo query still falls back to `PrimaryScan3` (818 ms vs 7 ms), and the
+GSI joining an `IntersectScan` still strips `SEARCH_SCORE()` from most rows (12–50 of 50
+across five queries).
 
 ---
 
@@ -81,11 +102,11 @@ given a parameter it cannot, and silently falls back to `PrimaryScan3` over the 
 collection. `USE INDEX (… USING FTS)` does **not** override this.
 
 ```
-parameterised geo query  →  PrimaryScan3(#primary)   777 ms
-inlined geo query        →  IndexFtsSearch(geo_idx)    6 ms
+parameterised geo query  →  PrimaryScan3(#primary)   818 ms   (7.6.11: 777 ms)
+inlined geo query        →  IndexFtsSearch(geo_idx)    7 ms   (7.6.11:   6 ms)
 ```
 
-There is no error, no warning — only a query that got 130× slower and will get worse as the
+There is no error, no warning — only a query that got 120× slower and will get worse as the
 collection grows. **This is the single most expensive mistake in this area.**
 
 A text `SEARCH()` does not have this problem: bound as a parameter it still resolves to
@@ -116,8 +137,8 @@ A parameterised `LIMIT` is not pushed into the FTS scan. The search service retu
 match, the query service fetches and sorts all of them, and then discards the tail.
 
 ```
-LIMIT $limit   →  359 ms   (992-hit term, 50 rows wanted)
-LIMIT 50       →   19 ms
+LIMIT $limit   →  362 ms   (1004-hit term, 50 rows wanted)   (7.6.11: 359 ms)
+LIMIT 50       →   23 ms                                     (7.6.11:  19 ms)
 ```
 
 Validate the integers (positive, capped, non-negative offset) and concatenate them. They are
@@ -130,10 +151,14 @@ over the FTS index *and* the GSI. Rows that reach the result via the GSI arrive 
 `SEARCH_SCORE()` **MISSING** — not null, absent.
 
 ```
-text + category, no hint   →  48 of 50 rows had no score
-text + category + rating   →  16 of 16 rows had no score
-same queries, hinted       →  0 missing
+text + category + rating, no hint  →  50, 50, 50, 40 of 50 rows had no score (four runs)
+same shape, four other categories  →  50, 50, 38, 12 of 50 rows had no score
+same queries, hinted               →  0 missing
 ```
+
+(7.6.11 showed the same thing on a text + `category` query alone: 48 of 50. On 8.0.2 a
+`category`-only filter kept its scores and it took the `rating` predicate as well to trigger
+it — so do not treat any particular predicate combination as safe, only the hint.)
 
 `ORDER BY SEARCH_SCORE(...) DESC` then sorts on a mostly-absent value, so the endpoint
 quietly returns badly ranked results. Nothing fails; the output is just wrong.
@@ -172,29 +197,40 @@ document, per index. That is the whole cost. It scales with the size of the **in
 not with the number of hits:
 
 ```
-text + geo,  1 km →  0 rows →   5 ms
-text + geo,  5 km →  5 rows →  39 ms   (7.8 ms/row)
-text + geo, 10 km → 15 rows → 153 ms   (10.2 ms/row)
-text + geo, 30 km → 43 rows → 507 ms   (11.8 ms/row)
+text + geo,   1 km →   1 row  →     7 ms
+text + geo,   5 km →   5 rows →    45 ms   ( 9.1 ms/row)
+text + geo,  10 km →  21 rows →   381 ms   (18.1 ms/row)
+text + geo,  30 km →  46 rows →   492 ms   (10.7 ms/row)
+text + geo, 500 km → 167 rows →  2689 ms   (16.1 ms/row)
 ```
 
 The per-row price is set by the index **mapping**, not by the query — a document has to be
 re-indexed either way:
 
 ```
-geo × geo   (tiny mapping: one geopoint)       594 rows → 126 ms →  0.21 ms/row
-text × geo  (match on one field)                43 rows → 185 ms →  4.3  ms/row
-text × geo  (match on the _all composite)       43 rows → 507 ms → 11.8  ms/row
+geo × geo   (tiny mapping: one geopoint)      603 rows → 131 ms →  0.22 ms/row
+text × geo  (match on one field)               45 rows → 171 ms →  3.8  ms/row
+text × geo  (match on the _all composite)      45 rows → 477 ms → 10.6  ms/row
 ```
 
-`LIMIT` does not help: `LIMIT 1` and `LIMIT 20` cost the same, because the intersection has to
-be computed before anything can be discarded.
+**`LIMIT` helps only until it doesn't.** On 8.0.2 a limit *below* the intersection size stops
+the scan early; reach the end of the intersection — or sort, or count — and the full price is
+back:
+
+```
+LIMIT  1 →   7 ms        LIMIT 45 (= all matches) → 481 ms
+LIMIT 20 →  16 ms        LIMIT 50 (> all matches) → 473 ms
+                         ORDER BY rating LIMIT 20 → 478 ms
+```
+
+Since a real query almost always sorts, treat this as "no help". (On 7.6.11 there was no
+pushdown at all: `LIMIT 1` cost the same 510 ms as `LIMIT 20`.)
 
 A **single** `SEARCH()` never pays this. The plan still shows the `search()` in the `Filter`,
 but at runtime the check is skipped, because every row provably came from that one scan:
 
 ```
-text + category, 1020 rows fetched → 369 ms → 0.36 ms/row   (plain KV fetch, no re-check)
+text + category, 978 rows fetched → 349 ms → 0.36 ms/row   (plain KV fetch, no re-check)
 ```
 
 **The fix: one FTS index containing both the text fields and the geopoint, and one
@@ -207,11 +243,11 @@ WHERE SEARCH(p, {"conjuncts": [$ftsText,
              {"index": "places_combined_idx", "out": "txt"})
 ```
 
-Same 21 rows, `IndexFtsSearch(places_combined_idx)` and no `IntersectScan`:
+Same 45 rows, `IndexFtsSearch(places_combined_idx)` and no `IntersectScan`:
 
 ```
-two indexes, IntersectScan   →  510 ms
-one combined index           →   30 ms
+two indexes, IntersectScan   →  481 ms
+one combined index           →   28 ms
 ```
 
 Note that Rule 1 still holds and still composes: the geo conjunct is an **inline literal** so
@@ -224,13 +260,15 @@ execution of a query shape* can return rows with no `SEARCH_SCORE()` at all on i
 fully indexed data; a repeat then has them all:
 
 ```
-term A, 1st run: 44 of 44 missing   2nd run: 0 missing
-term B, 1st run: 23 of 37 missing   2nd run: 0 missing
-term C, 1st run:  0 missing
+7.6.11:  term A, 1st run: 44 of 44 missing   2nd run: 0 missing
+         term B, 1st run: 23 of 37 missing   2nd run: 0 missing
+         term C, 1st run:  0 missing
+8.0.2:   14 fresh query shapes, 1st run: 0 missing every time
 ```
 
-Not deterministic, not tied to indexing having just finished. It disappears with the single
-scan, together with the cost. If you are stuck with the intersect, treat relevance sort as
+Not deterministic, and not tied to indexing having just finished. It did not reproduce at all
+on 8.0.2 — but "could not reproduce" is weaker than "fixed", and a single scan makes the
+question moot anyway, along with the cost. If you are stuck with the intersect, treat relevance sort as
 best-effort there, document it, and never assert "all rows scored" on a *single* execution in
 a test — warm the query up first, or the test is flaky (this is how it was found).
 
@@ -263,25 +301,26 @@ ORDER BY p.rating DESC LIMIT 20
 ```
 
 ```
-two SEARCH() calls, IntersectScan   506 ms
-one SEARCH() over a combined index   30 ms
+two SEARCH() calls, IntersectScan   494 ms
+one SEARCH() over a combined index   28 ms
 WITH + USE KEYS ARRAY_INTERSECT      13 ms      ← no extra index needed
 ```
 
 The id subqueries are **covered** — the plan shows `cover(search(…))` and `cover(meta(t).id)`,
-so no document is fetched to produce them: 1020 and 976 ids in ~5 ms each. Only the
+so no document is fetched to produce them: 978 and 1006 ids in ~5 ms each. Only the
 intersection is read, by key.
 
 It holds up as the sets grow, where the intersect degrades badly:
 
 | intersection | `USE KEYS` | `IntersectScan` |
 | --- | --- | --- |
-| 43 | 12 ms | 506 ms |
-| 143 | 21 ms | 2714 ms |
-| 1020 | 86 ms | 383 ms |
+| 45 | 13 ms | 494 ms |
+| 147 | 16 ms | 2626 ms |
+| 978 | 69 ms | 370 ms |
 
 (The intersect column is not monotone: the per-row re-check price varies with the query,
-measured between 0.4 and 19 ms. Do not fit a line through it — just note the direction.)
+measured between 0.4 and 18 ms. Do not fit a line through it — just note the direction. The
+978-row row is the widest possible radius, where the geo side matches everything.)
 
 **What you give up:**
 
@@ -299,8 +338,8 @@ is covered by the composite index — and keeps the fetch down to the final rows
 pays off when that predicate is *selective*, and the query builder usually cannot know:
 
 ```
-category = 'Farmers Market' (21 ids), 1020-row intersection →  79 ms  vs 86 ms  — marginal
-rating >= 3.5 (7759 ids, no narrowing),  43-row intersection →  32 ms  vs 13 ms  — worse
+category + rating (21 ids), 978-row intersection →  72 ms  vs 73 ms  — no difference
+rating >= 3.5 (7816 ids),    45-row intersection →  26 ms  vs 14 ms  — twice as slow
 ```
 
 Default to two lists and ordinary predicates; add the third only where you know the selectivity.
@@ -319,9 +358,13 @@ round trips plus the id lists on the wire.
 `PrimaryScan3`.
 
 ```
-rating only, composite index only  →  214 ms  (PrimaryScan3)
-rating only, plus (rating) index   →    8 ms
+rating only, composite index only  →  183 ms  (PrimaryScan3)   (7.6.11: 214 ms)
+rating only, plus (rating) index   →   14 ms                   (7.6.11:   8 ms)
 ```
+
+Verified by dropping the dedicated index and reading the plan, not by assuming: with
+`idx_places_rating` gone the planner goes straight to `PrimaryScan3(#primary)` even though a
+composite index containing `rating` exists.
 
 Enumerate the filter combinations your API actually allows and check each one's plan. A
 filter that is optional in the API is a filter that will arrive alone.
@@ -329,7 +372,7 @@ filter that is optional in the API is a filter that will arrive alone.
 ### Rule 7 — A query with no predicates is a full scan
 
 `SELECT … ORDER BY rating DESC LIMIT 50` with no `WHERE` is `PrimaryScan3` plus a sort of
-everything: ~300 ms at 20 k documents, and linear from there. Either require at least one
+everything: ~180 ms at 20 k documents (7.6.11: ~300 ms), and linear from there. Either require at least one
 filter, or accept it knowingly.
 
 ## 4. Designing the FTS index
@@ -403,16 +446,16 @@ Representative timings (20 k docs, `limit=50`, warm):
 
 | Query | Time | Note |
 | --- | --- | --- |
-| `category` (+ `rating`) via GSI | ~6 ms | limit pushed down |
-| geo 2 km (20 matches) | ~7 ms | |
-| `rating` only, with its own index | ~8 ms | |
+| `category` (+ `rating`) via GSI | ~4 ms | limit pushed down |
+| geo 2 km (15 matches) | ~5 ms | |
+| `rating` only, with its own index | ~7 ms | |
 | **text + geo, id intersect (Rule 5)** | **~13 ms** | two covered id scans, then a key scan |
-| text only | ~18 ms | limit pushed into FTS |
-| **text + geo, one combined index** | **~30 ms** | one scan, then post-filter |
-| geo 25 km (~1000 matches) | ~145 ms | fetch dominates |
-| no filters at all | ~300 ms | primary scan + sort |
-| text + `category` + `rating` | ~350 ms | post-filter, no limit pushdown |
-| ~~text + geo, two indexes~~ | ~~~510 ms~~ | intersect + per-document re-check (Rule 4) |
+| text only | ~16 ms | limit pushed into FTS |
+| **text + geo, one combined index** | **~28 ms** | one scan, then post-filter |
+| geo 25 km (~1000 matches) | ~130 ms | fetch dominates |
+| no filters at all | ~180 ms | primary scan + sort |
+| text + `category` + `rating` | ~346 ms | post-filter, no limit pushdown |
+| ~~text + geo, two indexes~~ | ~~~494 ms~~ | intersect + per-document re-check (Rule 4) |
 
 The jump from 18 ms to 350 ms when a category filter is added is Rule 3's trade-off, not a
 bug. If that matters more than exact scoring, move the scalar fields into the FTS index and
@@ -488,6 +531,14 @@ assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(place
 load, `/api/index/<name>/count` must reach the document count before search results mean
 anything. Partial results during ingestion look exactly like a broken query.
 
+**If the count stops climbing, check the FTS memory quota before anything else.** Building
+three indexes over 20 k × 5.3 KB documents at once does not fit in a 512 MB FTS quota: the
+herder gets two thirds of it, starts throttling, and the counts freeze — here at ~17 000 of
+20 000, with no error anywhere except `indexing over indexQuota` repeated in
+`/opt/couchbase/var/lib/couchbase/logs/fts.log`. It looks exactly like a stuck cluster.
+Doubling the quota to 1024 MB finished all three in ~2 minutes. Steady-state usage afterwards
+was ~220 MB, so sizing on the finished index is misleading — the build peak is what matters.
+
 ## 9. Checklist
 
 For a review, or as acceptance criteria in a spec.
@@ -527,6 +578,7 @@ For a review, or as acceptance criteria in a spec.
 | Two FTS predicates needed, but no index has both fields | Rule 5 (intersect ids) or build a combined index (Rule 4) |
 | `SEARCH_SCORE()` is always null | the search sits in a subquery — that is Rule 5's trade |
 | Search returns fewer results than expected right after a load | FTS still ingesting (§8) |
+| Indexed document count freezes short of the total, no error | FTS memory quota too small for the build (§8) |
 | A tag or code never matches | `standard` analyzer where `keyword` was meant (§4) |
 | An unqualified search matches nothing | `include_in_all` not set on the fields (§4) |
 | Query works locally, fails on a fresh environment | index created by hand, not by the application (§4) |

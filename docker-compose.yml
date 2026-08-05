@@ -1,6 +1,6 @@
 services:
   couchbase:
-    image: couchbase/server:7.6.11
+    image: couchbase/server:8.0.2
     hostname: couchbase
     ports:
       - "8091-8097:8091-8097"
@@ -19,7 +19,7 @@ services:
     restart: unless-stopped
 
   couchbase-init:
-    image: couchbase/server:7.6.11
+    image: couchbase/server:8.0.2
     depends_on:
       couchbase:
         condition: service_healthy

@@ -22,13 +22,17 @@ done
 # cluster admin exists - so an authenticated call is what reliably tells us apart.
 if ! curl -sf -u "${USER}:${PASS}" "http://${HOST}:8091/pools/default" > /dev/null 2>&1; then
   echo "Initializing cluster..."
+  # The FTS quota is 1024, not the 512 the other services get: the app builds three FTS
+  # indexes over 20k documents at once, and the herder (which gets 2/3 of the quota) then
+  # throttles indexing indefinitely - "indexing over indexQuota" in fts.log, index counts
+  # frozen around 17k. Steady-state usage afterwards is ~220 MB.
   couchbase-cli cluster-init \
     --cluster "${CLUSTER}" \
     --cluster-username "${USER}" \
     --cluster-password "${PASS}" \
     --cluster-ramsize 1024 \
     --cluster-index-ramsize 512 \
-    --cluster-fts-ramsize 512 \
+    --cluster-fts-ramsize 1024 \
     --services data,index,query,fts \
     --index-storage-setting default
 else
