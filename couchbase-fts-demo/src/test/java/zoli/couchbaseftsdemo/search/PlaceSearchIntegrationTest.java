@@ -190,6 +190,44 @@ class PlaceSearchIntegrationTest {
     }
 
     @Test
+    @DisplayName("without a score sort, text and geo become two intersected id lists")
+    void textAndGeoWithoutScoreIntersectIds() {
+        // No limit in the base query: the id-set comparison below only holds while the
+        // whole result set fits inside one page, so the limit is set once, per call.
+        String query = "q=cafe&lat=47.4979&lon=19.0402&distance=3000km&category=Cafe";
+        SearchResponse response = api.search(query + "&sort=rating&limit=50&explain=true");
+
+        // Each SEARCH() alone in a subquery, intersected by id: no scan re-checks the
+        // documents, and only the survivors are fetched (measured on 20k docs: 13ms
+        // against 30ms through the combined index).
+        assertThat(response.expectedIndexes())
+                .containsExactly("places_text_idx", "places_geo_idx");
+        assertThat(response.plan())
+                .anyMatch(step -> step.contains("SubquerySearch(places_text_idx)"))
+                .anyMatch(step -> step.contains("SubquerySearch(places_geo_idx)"))
+                .anyMatch(step -> step.contains("KeyScan"))
+                .noneMatch(step -> step.contains("IntersectScan"));
+        assertThat(response.results()).isNotEmpty();
+        assertThat(response.results()).allSatisfy(hit -> {
+            assertThat(hit.category()).isEqualTo("Cafe");
+            // The search sits in a subquery, so there is nothing left to score by.
+            assertThat(hit.score()).isNull();
+        });
+        assertThat(response.results()).isSortedAccordingTo(
+                (a, b) -> Double.compare(b.rating(), a.rating()));
+
+        // Same documents either way - only the ordering and the score differ.
+        SearchResponse byRating = api.search(query + "&sort=rating&limit=100");
+        assertThat(byRating.count()).as("result set outgrew the page - comparison invalid")
+                .isLessThan(100);
+        assertThat(ids(byRating)).isEqualTo(ids(api.search(query + "&limit=100")));
+    }
+
+    private static Set<String> ids(SearchResponse response) {
+        return response.results().stream().map(PlaceHit::id).collect(Collectors.toSet());
+    }
+
+    @Test
     @DisplayName("paging returns disjoint pages")
     void paging() {
         List<String> first = api.search("sort=name&limit=5&offset=0").results()

@@ -80,8 +80,9 @@ The app splits into four packages under `zoli.couchbaseftsdemo`:
   needs an index) tops the collection up to `app.seed.target-count`, skipping when already
   full.
 - `search` — `PlaceSearchService` builds one N1QL statement combining the FTS search with the
-  N1QL predicates, picking the text, geo or combined FTS index from which parameters arrived.
-  This is where the non-obvious behaviour lives.
+  N1QL predicates. `buildStatement()` picks one of two shapes and the FTS index to match,
+  from which parameters arrived and how the caller wants the results sorted. This is where
+  the non-obvious behaviour lives.
 
 Keyspace and index names come from `app.search.*` and are validated against
 `[A-Za-z0-9_.\-%]+` at startup, because they are interpolated into the statement rather than
@@ -111,16 +112,25 @@ dataset; the comments in the file record the numbers, and README.md explains the
   text search are deliberately left unhinted so they can still use the GSI.
 - **`idx_places_rating` exists because `rating` is the second column** of
   `idx_places_category_rating` and so has no usable prefix on its own (214ms → 8ms).
-- **`q` + `lat`/`lon` emits one `SEARCH()` with a `conjuncts` query against
-  `places_combined_idx`, not two `SEARCH()` calls.** Two searches on the same alias force an
-  `IntersectScan`, after which the planner re-checks both `search()` predicates in a `Filter`
-  below the `Fetch` — rebuilding every surviving document in memory per index mapping. Cost
-  tracks the intersection size, not the hit count (5/15/43 rows → 39/153/507ms), and `LIMIT`
-  does not help. One scan: 510ms → 30ms, and no missing scores. Splitting this back into two
-  `SEARCH()` calls is the single most expensive change you can make here.
+- **`q` + `lat`/`lon` never emits two `SEARCH()` calls.** Two searches on the same alias force
+  an `IntersectScan`, after which the planner re-checks both `search()` predicates in a
+  `Filter` below the `Fetch` — rebuilding every surviving document in memory per index
+  mapping. Cost tracks the intersection size, not the hit count (5/15/43 rows →
+  39/153/507ms), and `LIMIT` does not help. Restoring that shape is the single most expensive
+  change you can make here. Instead, `usesKeyIntersect()` picks between two shapes:
+  - `sort=score` (the default) → one `SEARCH()` with a `conjuncts` query against
+    `places_combined_idx`: 510ms → **30ms**, scores intact.
+  - `sort=rating`/`name` → `WITH` id subqueries + `USE KEYS ARRAY_INTERSECT`: **13ms**, no
+    third index needed, but `score` is `null` because the search sits in a subquery.
+  Both return the same documents; the tests assert that.
+- **`explain=true` also reads `WITH` bindings.** A `USE KEYS` statement plans as a bare
+  `KeyScan`; the subqueries live in `~children[0].bindings[].expr` as compiled text, not as
+  operators, so `collectWithBindings()` pulls the index names out and reports them as
+  `SubquerySearch(<index>)`. Without that the plan would under-report and the
+  expectedIndexes-vs-plan assertions would be meaningless on that path.
 
 Two `SEARCH()` calls on the same keyspace would each need their own `out` name — the reason
-`TEXT_OUT`/`GEO_OUT` exist — but the service now emits at most one per query.
+`TEXT_OUT`/`GEO_OUT` exist; they now double as the CTE names on the key-intersect path.
 
 `expectedIndexes` in the response is derived from the predicates, not measured. If you change
 the predicate/index mapping, re-check it against reality with `explain=true`, which returns

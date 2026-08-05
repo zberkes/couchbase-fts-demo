@@ -101,14 +101,14 @@ meaningful clusters rather than uniform noise.
 | `minRating`, `maxRating` | – | range, N1QL |
 | `lat`, `lon` | – | must be given together; runs against `places_geo_idx`, or `places_combined_idx` when `q` is also given |
 | `distance` | `10km` | `mm cm in yd ft m km mi`, e.g. `500m`, `2.5km` |
-| `sort` | `score` | `score` \| `rating` \| `name`; falls back to `rating` without `q` |
+| `sort` | `score` | `score` \| `rating` \| `name`; falls back to `rating` without `q`. With `q` **and** `lat`/`lon` this also picks the query shape — see note 6 |
 | `limit` | `20` | capped at 100 |
 | `offset` | `0` | |
 | `explain` | `false` | also run `EXPLAIN` and return the scan operators actually chosen |
 
 Returns `count`, `limit`, `offset`, `tookMillis`, `expectedIndexes`, `results[]`, and
-`plan` when `explain=true`. `score` is only populated when `q` was given. Bulky fields
-(`description`, `reviews`) are omitted from search results.
+`plan` when `explain=true`. `score` is populated when `q` was given, except on the id-intersect
+path of note 6. Bulky fields (`description`, `reviews`) are omitted from search results.
 
 `expectedIndexes` is derived from the predicates, not measured — it has been checked
 against `plan` for every filter combination, but `explain=true` is the ground truth:
@@ -142,8 +142,8 @@ The rules below are specific to this codebase. For the general technique — how
 `SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
 checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
 
-Five non-obvious things, all measured on this dataset. The first three and the fifth are
-handled in `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
+Six non-obvious things, all measured on this dataset. All but the fourth are handled in
+`PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
 
 **1. A parameterised geo query silently disables the geo index.** The planner reads the
 FTS query object at plan time to decide whether the geo index applies. Passed as a named
@@ -194,6 +194,30 @@ the planner only needs to see the geo half to pick the index. The old two-scan p
 missing then 0; another term 23 of 37 then 0; a third 0 straight away); with a single scan
 that cannot happen, so `sort=score` is now reliable on every path.
 
+**6. Without a score, intersecting id lists beats searching at all.** `sort=rating` or
+`sort=name` with `q` *and* `lat`/`lon` does not search the combined index. It puts each
+`SEARCH()` alone in a `WITH` subquery that returns only `META().id`, intersects the two lists
+with `ARRAY_INTERSECT`, and reads the survivors by key:
+
+```sql
+WITH txt AS (SELECT RAW META(t).id FROM … WHERE SEARCH(t, $ftsText, {"index":"places_text_idx"})),
+     geo AS (SELECT RAW META(g).id FROM … WHERE SEARCH(g, {…30km…}, {"index":"places_geo_idx"}))
+SELECT … FROM `demo`.`app`.`documents` AS p USE KEYS ARRAY_INTERSECT(txt, geo)
+WHERE p.category = $category AND p.rating >= $minRating ORDER BY p.rating DESC LIMIT 20
+```
+
+Same 21 documents, **13 ms** — and no third index is involved. Each subquery is *covered*
+(`cover(search(…))` in the plan), so producing 1020 and 976 ids costs ~5 ms each and touches
+no documents; only the intersection is fetched. It holds up as the sets grow — 143-row
+intersection: 21 ms against 2714 ms for the two-`SEARCH()` version.
+
+What it costs is the score: the search lives in a subquery, so `SEARCH_SCORE()` has nothing
+to refer to and `score` comes back `null`. That is why `sort=score` — the default — stays on
+the combined index. `category`/`rating` deliberately remain ordinary predicates rather than a
+third intersected id list: that only wins when the predicate is selective (`category`, 79 ms
+vs 86 ms on a 1020-row intersection) and loses when it is not (`rating >= 3.5`, 7759 ids,
+32 ms vs 13 ms).
+
 ### Rough timings (20k docs, `limit=50`, warm)
 
 | query | time |
@@ -201,8 +225,9 @@ that cannot happen, so `sort=score` is now reliable on every path.
 | `category` (+ `rating`) | ~6 ms |
 | geo 2 km | ~7 ms |
 | `rating` only | ~8 ms |
+| text + geo (+ filters), `sort=rating` — id intersect | ~13 ms |
 | text only | ~18 ms |
-| text + geo (+ filters), combined index | ~30 ms |
+| text + geo (+ filters), `sort=score` — combined index | ~30 ms |
 | geo 25 km (~1000 matches) | ~145 ms |
 | no filters at all (primary scan + sort) | ~300 ms |
 | text + `category` + `rating` | ~350 ms |

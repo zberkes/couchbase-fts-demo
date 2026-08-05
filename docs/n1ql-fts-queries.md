@@ -31,9 +31,13 @@ filters and only lightly textual, indexing those scalars into the FTS index and 
 in one `SEARCH()` is usually faster.
 
 Where two FTS predicates apply at once (text *and* geo, say), the choice is not "two indexes
-or one" but "one scan or two". Put both field kinds in one index and express the pair as a
-single `SEARCH()` with `conjuncts` — Rule 4 explains why the two-scan version is an order of
-magnitude slower.
+or one" but "one scan or two". Two `SEARCH()` calls in one query block are an order of
+magnitude slower (Rule 4); pick one of:
+
+| you need | do this |
+| --- | --- |
+| relevance ranking | one index holding both field kinds, one `SEARCH()` with `conjuncts` (Rule 4) |
+| no score, sort on a stored field | `WITH` id subqueries + `USE KEYS ARRAY_INTERSECT` (Rule 5) — no new index |
 
 ## 2. Anatomy of the statement
 
@@ -233,9 +237,82 @@ a test — warm the query up first, or the test is flaky (this is how it was fou
 The price of the fix is a third FTS index to build and keep in memory. Weigh that against
 keeping two lean ones; going the other way — keeping *only* the combined index — costs
 nothing at query time, since a single scan is a single scan whichever fields the mapping
-happens to contain.
+happens to contain. If you do not need the score at all, Rule 5 is cheaper still and needs
+no new index.
 
-### Rule 5 — Composite GSI column order decides what is usable
+### Rule 5 — Without a score, intersect ids instead of searching twice
+
+Rule 4's problem is that both `SEARCH()` calls live in the same query block. Move each into
+its own subquery and the intersection becomes an ordinary set operation on document ids —
+no `IntersectScan`, so no per-document re-check, and the outer statement reads only the
+documents that survived:
+
+```sql
+WITH txt AS (SELECT RAW META(t).id FROM `b`.`s`.`c` AS t
+             USE INDEX (places_text_idx USING FTS)
+             WHERE SEARCH(t, $ftsText, {"index": "places_text_idx"})),
+     geo AS (SELECT RAW META(g).id FROM `b`.`s`.`c` AS g
+             WHERE SEARCH(g, {"location": {"lon": 19.0402, "lat": 47.4979},
+                              "distance": "30km", "field": "location"},
+                          {"index": "places_geo_idx"}))
+SELECT …
+FROM   `b`.`s`.`c` AS p
+USE KEYS ARRAY_INTERSECT(txt, geo)
+WHERE  p.category = $category AND p.rating >= $minRating
+ORDER BY p.rating DESC LIMIT 20
+```
+
+```
+two SEARCH() calls, IntersectScan   506 ms
+one SEARCH() over a combined index   30 ms
+WITH + USE KEYS ARRAY_INTERSECT      13 ms      ← no extra index needed
+```
+
+The id subqueries are **covered** — the plan shows `cover(search(…))` and `cover(meta(t).id)`,
+so no document is fetched to produce them: 1020 and 976 ids in ~5 ms each. Only the
+intersection is read, by key.
+
+It holds up as the sets grow, where the intersect degrades badly:
+
+| intersection | `USE KEYS` | `IntersectScan` |
+| --- | --- | --- |
+| 43 | 12 ms | 506 ms |
+| 143 | 21 ms | 2714 ms |
+| 1020 | 86 ms | 383 ms |
+
+(The intersect column is not monotone: the per-row re-check price varies with the query,
+measured between 0.4 and 19 ms. Do not fit a line through it — just note the direction.)
+
+**What you give up:**
+
+- **`SEARCH_SCORE()`.** The search is in a subquery; the outer statement has nothing to
+  reference. This is the whole reason to keep a combined index around for relevance-sorted
+  queries and use this shape only for `ORDER BY` on a stored field.
+- **Memory.** Both id arrays materialise in the query service. 20 000 UUIDs ≈ 700 KB is
+  nothing; tens of millions is not. If one side can match most of the collection, narrow it
+  first or use the combined index.
+- **Pushdown.** `USE KEYS` is a key scan, so scalar filters and the sort run after the fetch.
+  Fine while the intersection is small.
+
+**Adding the GSI as a third id list** works — `SELECT RAW META(c).id … WHERE c.category = $x`
+is covered by the composite index — and keeps the fetch down to the final rows. But it only
+pays off when that predicate is *selective*, and the query builder usually cannot know:
+
+```
+category = 'Farmers Market' (21 ids), 1020-row intersection →  79 ms  vs 86 ms  — marginal
+rating >= 3.5 (7759 ids, no narrowing),  43-row intersection →  32 ms  vs 13 ms  — worse
+```
+
+Default to two lists and ordinary predicates; add the third only where you know the selectivity.
+
+**Do not stage the ids through a document.** A tempting variant is to have the search write
+its id list into a scratch document and read it back. In the shape above the ids never leave
+the cluster in the first place — the query service intersects them in memory, in one round
+trip. A staging document only adds a KV write, a read, a TTL to manage and garbage to collect.
+The same applies to doing the intersection in application code: it works, and costs two extra
+round trips plus the id lists on the wire.
+
+### Rule 6 — Composite GSI column order decides what is usable
 
 `(category, rating)` serves `category = ?`, and `category = ? AND rating >= ?`. It does
 **not** serve `rating >= ?` alone — `rating` is not a prefix, so that query goes to
@@ -249,7 +326,7 @@ rating only, plus (rating) index   →    8 ms
 Enumerate the filter combinations your API actually allows and check each one's plan. A
 filter that is optional in the API is a filter that will arrive alone.
 
-### Rule 6 — A query with no predicates is a full scan
+### Rule 7 — A query with no predicates is a full scan
 
 `SELECT … ORDER BY rating DESC LIMIT 50` with no `WHERE` is `PrimaryScan3` plus a sort of
 everything: ~300 ms at 20 k documents, and linear from there. Either require at least one
@@ -329,6 +406,7 @@ Representative timings (20 k docs, `limit=50`, warm):
 | `category` (+ `rating`) via GSI | ~6 ms | limit pushed down |
 | geo 2 km (20 matches) | ~7 ms | |
 | `rating` only, with its own index | ~8 ms | |
+| **text + geo, id intersect (Rule 5)** | **~13 ms** | two covered id scans, then a key scan |
 | text only | ~18 ms | limit pushed into FTS |
 | **text + geo, one combined index** | **~30 ms** | one scan, then post-filter |
 | geo 25 km (~1000 matches) | ~145 ms | fetch dominates |
@@ -374,6 +452,12 @@ Rule 1: the index was named but not used.
 below it will repeat both `search()` calls; with a single scan the same `Filter` text appears
 but costs nothing, so read the scan, not the filter.
 
+**`WITH` bindings are not planned as operators.** A Rule 5 statement explains as a bare
+`KeyScan` — the subqueries appear under `~children[0].bindings[].expr` as compiled
+*expression text*, not as a nested operator tree. Read the index out of that text if you want
+the full picture (`cover(search(…))` there also confirms the id list is answered without a
+fetch); an operator walker alone will silently under-report.
+
 **Time a `COUNT(*)`, not just the rows.** `SELECT COUNT(*) … WHERE <predicates>` strips out
 projection, fetch and sort, so what remains is the scan and whatever the engine still has to
 do per document. Rule 4 was isolated exactly this way: single searches counted 1000 hits in
@@ -412,9 +496,12 @@ For a review, or as acceptance criteria in a spec.
 - [ ] `Double.toString()` (or an explicitly locale-independent format) for inlined numbers
 - [ ] `LIMIT`/`OFFSET` are validated integer literals, not parameters
 - [ ] `USE INDEX (… USING FTS)` present exactly when a text search is, and absent otherwise
-- [ ] At most one `SEARCH()` per keyspace alias; multiple FTS conditions expressed as
-      `conjuncts`/`disjuncts` over an index that covers all the fields involved
-- [ ] An FTS index exists for every combination of FTS predicates the API allows
+- [ ] At most one `SEARCH()` per keyspace alias and query block; multiple FTS conditions
+      expressed as `conjuncts`/`disjuncts` over an index that covers all the fields involved,
+      or as id subqueries intersected with `USE KEYS ARRAY_INTERSECT` (Rule 5)
+- [ ] An FTS index exists for every combination of FTS predicates the API allows, unless that
+      combination is served by the id-intersect shape
+- [ ] Queries that do not need `SEARCH_SCORE()` are not paying for a scan that produces it
 - [ ] Relevance sort documented as best-effort anywhere two FTS scans still intersect
 - [ ] A GSI exists for every filter combination the API permits, including each filter alone
 - [ ] Unfiltered queries are either rejected or knowingly accepted as a full scan
@@ -436,7 +523,9 @@ For a review, or as acceptance criteria in a spec.
 | Adding a second `SEARCH()` costs 10× and `LIMIT` no longer helps | Rule 4 (per-document re-check after the intersect) |
 | Cost tracks the size of the intersection, not the number of hits | Rule 4 |
 | Scores missing on the first call, fine afterwards | Rule 4 (two FTS scans intersecting) |
-| One filter is fast, the same filter alone is slow | Rule 5 (not a prefix of the composite index) |
+| One filter is fast, the same filter alone is slow | Rule 6 (not a prefix of the composite index) |
+| Two FTS predicates needed, but no index has both fields | Rule 5 (intersect ids) or build a combined index (Rule 4) |
+| `SEARCH_SCORE()` is always null | the search sits in a subquery — that is Rule 5's trade |
 | Search returns fewer results than expected right after a load | FTS still ingesting (§8) |
 | A tag or code never matches | `standard` analyzer where `keyword` was meant (§4) |
 | An unqualified search matches nothing | `include_in_all` not set on the fields (§4) |

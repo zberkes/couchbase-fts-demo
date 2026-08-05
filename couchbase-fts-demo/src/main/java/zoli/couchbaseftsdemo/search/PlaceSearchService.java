@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -26,9 +28,12 @@ import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
  * <ul>
  * <li>free text -> {@code SEARCH()} against the text FTS index</li>
  * <li>geo radius -> {@code SEARCH()} against the geo FTS index</li>
- * <li>both together -> a single {@code SEARCH()} with a {@code conjuncts} query against
- * the combined FTS index, which is an order of magnitude faster than intersecting the
- * two - see {@link #ftsCondition}</li>
+ * <li>both together, sorted by score -> a single {@code SEARCH()} with a {@code conjuncts}
+ * query against the combined FTS index, which is an order of magnitude faster than
+ * intersecting the two - see {@link #ftsCondition}</li>
+ * <li>both together, sorted by anything else -> two id-list subqueries intersected with
+ * {@code USE KEYS ARRAY_INTERSECT}, faster again but scoreless - see
+ * {@link #usesKeyIntersect}</li>
  * <li>category / rating -> ordinary N1QL predicates, backed by the
  * {@code idx_places_category_rating} GSI when no SEARCH() is present</li>
  * </ul>
@@ -46,6 +51,9 @@ public class PlaceSearchService {
     private static final String TEXT_OUT = "txt";
     private static final String GEO_OUT = "geo";
 
+    /** The {@code {"index": "..."}} option inside a compiled WITH-binding subquery. */
+    private static final Pattern SUBQUERY_INDEX = Pattern.compile("\"index\"\\s*:\\s*\"([^\"]+)\"");
+
     /** Everything except the bulky description/reviews fields. */
     private static final String PROJECTION = """
             META(p).id AS id, p.name, p.category, p.tags, p.address, p.location, \
@@ -60,12 +68,66 @@ public class PlaceSearchService {
     }
 
     public SearchResponse search(SearchCriteria criteria) {
-        List<String> conditions = new ArrayList<>();
         List<String> usedIndexes = new ArrayList<>();
         JsonObject params = JsonObject.create();
+        String statement = buildStatement(criteria, usedIndexes, params);
 
-        ftsCondition(criteria, conditions, usedIndexes, params);
+        log.debug("Search N1QL: {} | params: {}", statement, params);
 
+        long start = System.nanoTime();
+        QueryResult result = cluster.query(statement, QueryOptions.queryOptions().parameters(params));
+        List<PlaceHit> hits = result.rowsAsObject().stream().map(PlaceSearchService::toHit).toList();
+        long tookMillis = (System.nanoTime() - start) / 1_000_000;
+
+        List<String> plan = criteria.explain() ? explain(statement, params) : null;
+
+        return new SearchResponse(hits.size(), criteria.limit(), criteria.offset(), tookMillis,
+                expectedIndexes(criteria, usedIndexes), plan, hits);
+    }
+
+    /** Fills {@code usedIndexes} with the FTS indexes the statement pins, if any. */
+    private String buildStatement(SearchCriteria criteria, List<String> usedIndexes, JsonObject params) {
+        boolean keyIntersect = usesKeyIntersect(criteria);
+        List<String> conditions = new ArrayList<>();
+        StringBuilder statement = new StringBuilder();
+
+        if (keyIntersect) {
+            params.put("ftsText", textQuery(criteria));
+            usedIndexes.add(properties.textIndex());
+            usedIndexes.add(properties.geoIndex());
+            statement.append(idSetCtes(criteria)).append(' ');
+        } else {
+            ftsCondition(criteria, conditions, usedIndexes, params);
+        }
+        scalarConditions(criteria, conditions, params);
+
+        // No score on the key-intersect path: the search lives in a subquery, and there is
+        // nothing in the outer statement for SEARCH_SCORE() to refer to.
+        String scoreExpression = criteria.hasText() && !keyIntersect
+                ? "SEARCH_SCORE(p." + TEXT_OUT + ")"
+                : "NULL";
+        statement.append("SELECT ").append(PROJECTION)
+                .append(", ").append(scoreExpression).append(" AS score")
+                .append(" FROM ").append(properties.keyspace()).append(" AS p");
+        if (keyIntersect) {
+            statement.append(" USE KEYS ARRAY_INTERSECT(").append(TEXT_OUT).append(", ").append(GEO_OUT).append(")");
+        } else {
+            statement.append(indexHint(criteria, usedIndexes));
+        }
+        if (!conditions.isEmpty()) {
+            statement.append(" WHERE ").append(String.join(" AND ", conditions));
+        }
+        statement.append(" ORDER BY ").append(orderBy(criteria));
+        // Literals, not parameters: a parameterised LIMIT cannot be pushed down into the
+        // FTS index scan, so the search service hands back every match and the query
+        // service fetches and sorts all of them before discarding the tail (measured:
+        // 359ms vs 19ms for a 992-hit term). Both values are validated ints.
+        statement.append(" LIMIT ").append(criteria.limit())
+                .append(" OFFSET ").append(criteria.offset());
+        return statement.toString();
+    }
+
+    private void scalarConditions(SearchCriteria criteria, List<String> conditions, JsonObject params) {
         if (criteria.category() != null && !criteria.category().isBlank()) {
             conditions.add("p.category = $category");
             params.put("category", criteria.category());
@@ -78,35 +140,40 @@ public class PlaceSearchService {
             conditions.add("p.rating <= $maxRating");
             params.put("maxRating", criteria.maxRating());
         }
+    }
 
-        String scoreExpression = criteria.hasText() ? "SEARCH_SCORE(p." + TEXT_OUT + ")" : "NULL";
-        StringBuilder statement = new StringBuilder("SELECT ")
-                .append(PROJECTION)
-                .append(", ").append(scoreExpression).append(" AS score")
-                .append(" FROM ").append(properties.keyspace()).append(" AS p")
-                .append(indexHint(criteria, usedIndexes));
-        if (!conditions.isEmpty()) {
-            statement.append(" WHERE ").append(String.join(" AND ", conditions));
-        }
-        statement.append(" ORDER BY ").append(orderBy(criteria));
-        // Literals, not parameters: a parameterised LIMIT cannot be pushed down into the
-        // FTS index scan, so the search service hands back every match and the query
-        // service fetches and sorts all of them before discarding the tail (measured:
-        // 359ms vs 19ms for a 992-hit term). Both values are validated ints.
-        statement.append(" LIMIT ").append(criteria.limit())
-                .append(" OFFSET ").append(criteria.offset());
+    /**
+     * Text and geo together, with no relevance sort to preserve, are answered by
+     * intersecting two lists of document ids instead of searching. Each {@code SEARCH()}
+     * sits alone in its own subquery, so neither pays the per-document re-check that an
+     * {@code IntersectScan} forces (Rule 4 of docs/n1ql-fts-queries.md), and the outer
+     * statement only reads the documents that survived. Measured against the same query
+     * through the combined index: 13ms vs 30ms, and vs the two-SEARCH() intersect: 506ms.
+     * <p>
+     * The price is the score, which is why {@code sort=score} - the default - keeps the
+     * combined index instead.
+     */
+    private boolean usesKeyIntersect(SearchCriteria criteria) {
+        return criteria.hasText() && criteria.hasGeo() && criteria.sort() != SearchCriteria.SortBy.SCORE;
+    }
 
-        log.debug("Search N1QL: {} | params: {}", statement, params);
-
-        long start = System.nanoTime();
-        QueryResult result = cluster.query(statement.toString(), QueryOptions.queryOptions().parameters(params));
-        List<PlaceHit> hits = result.rowsAsObject().stream().map(PlaceSearchService::toHit).toList();
-        long tookMillis = (System.nanoTime() - start) / 1_000_000;
-
-        List<String> plan = criteria.explain() ? explain(statement.toString(), params) : null;
-
-        return new SearchResponse(hits.size(), criteria.limit(), criteria.offset(), tookMillis,
-                expectedIndexes(criteria, usedIndexes), plan, hits);
+    /**
+     * The two id lists, named after the {@code out} names they replace. Deliberately only
+     * the two FTS sides: category/rating stay ordinary predicates on the fetched documents.
+     * A third, GSI-backed CTE intersected alongside them works and keeps the fetch down to
+     * the final rows, but only pays off when the predicate is selective - {@code category}
+     * on a 1020-row intersection was 79ms against 86ms, while {@code rating >= 3.5} (7759
+     * ids, no narrowing) made the same query 32ms instead of 13ms. The service cannot know
+     * the selectivity, so it does not gamble.
+     */
+    private String idSetCtes(SearchCriteria criteria) {
+        String keyspace = properties.keyspace();
+        return ("WITH %s AS (SELECT RAW META(t).id FROM %s AS t USE INDEX (%s USING FTS)"
+                + " WHERE SEARCH(t, $ftsText, {\"index\": \"%s\"})),"
+                + " %s AS (SELECT RAW META(g).id FROM %s AS g"
+                + " WHERE SEARCH(g, %s, {\"index\": \"%s\"}))")
+                .formatted(TEXT_OUT, keyspace, properties.textIndex(), properties.textIndex(),
+                        GEO_OUT, keyspace, geoQuery(criteria), properties.geoIndex());
     }
 
     /**
@@ -127,13 +194,7 @@ public class PlaceSearchService {
     private void ftsCondition(SearchCriteria criteria, List<String> conditions,
             List<String> usedIndexes, JsonObject params) {
         if (criteria.hasText()) {
-            // The text query stays a bound parameter even inside the inlined conjunction
-            // below: it is arbitrary user input that must never reach the statement text.
-            // The planner does not need to see it - the geo conjunct next to it is enough
-            // for it to pick the FTS index (verified: IndexFtsSearch either way).
-            params.put("ftsText", JsonObject.create()
-                    .put("match", criteria.q())
-                    .put("operator", criteria.matchAll() ? "and" : "or"));
+            params.put("ftsText", textQuery(criteria));
         }
 
         if (criteria.hasText() && criteria.hasGeo()) {
@@ -149,6 +210,19 @@ public class PlaceSearchService {
                     .formatted(geoQuery(criteria), properties.geoIndex(), GEO_OUT));
             usedIndexes.add(properties.geoIndex());
         }
+    }
+
+    /**
+     * The text query is always a bound parameter - including inside the inlined conjunction
+     * of the combined-index path and inside the subquery of the key-intersect path. It is
+     * arbitrary user input and must never reach the statement text. The planner does not
+     * need to see it: alone in a statement there is nothing else to choose, and next to the
+     * geo conjunct the geo half is enough (verified: {@code IndexFtsSearch} either way).
+     */
+    private static JsonObject textQuery(SearchCriteria criteria) {
+        return JsonObject.create()
+                .put("match", criteria.q())
+                .put("operator", criteria.matchAll() ? "and" : "or");
     }
 
     /**
@@ -212,6 +286,7 @@ public class PlaceSearchService {
             String index = node.getString("index");
             scans.add(index == null ? operator : operator + "(" + index + ")");
         }
+        collectWithBindings(node, scans);
         for (String name : node.getNames()) {
             Object child = node.get(name);
             if (child instanceof JsonObject object) {
@@ -224,6 +299,28 @@ public class PlaceSearchService {
                 });
             }
         }
+    }
+
+    /**
+     * A {@code WITH} binding is not planned as a nested operator tree - the plan carries it
+     * as the compiled subquery <em>expression</em>, so walking operators alone would report
+     * a key-intersect query as a bare {@code KeyScan} and hide the two FTS scans that feed
+     * it. The compiled text names the index it resolved to, so pull that out. It also shows
+     * the search wrapped in {@code cover(...)}, i.e. answered from the index with no
+     * document fetch - which is what makes collecting a thousand ids cost ~5ms.
+     */
+    private static void collectWithBindings(JsonObject node, List<String> scans) {
+        if (!(node.get("bindings") instanceof JsonArray bindings)) {
+            return;
+        }
+        bindings.forEach(binding -> {
+            if (binding instanceof JsonObject object && object.getString("expr") != null) {
+                Matcher matcher = SUBQUERY_INDEX.matcher(object.getString("expr"));
+                while (matcher.find()) {
+                    scans.add("SubquerySearch(" + matcher.group(1) + ")");
+                }
+            }
+        });
     }
 
     /** Full document by id, including the fields the search projection leaves out. */

@@ -10,6 +10,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -145,12 +146,41 @@ class FullDatasetSmokeTest {
     }
 
     @Test
+    @DisplayName("text plus geo without a score sort intersects two id lists instead")
+    void textAndGeoWithoutScoreIntersectIds() {
+        // No limit in the base query: the id-set comparison below only holds while the
+        // whole result set fits inside one page, so the limit is set once, per call.
+        String query = "q=cafe&lat=51.5074&lon=-0.1278&distance=25km&category=Cafe";
+
+        SearchResponse response = api.search(query + "&sort=rating&limit=50&explain=true");
+        assertThat(response.plan())
+                .anyMatch(step -> step.contains("SubquerySearch(places_text_idx)"))
+                .anyMatch(step -> step.contains("SubquerySearch(places_geo_idx)"))
+                .anyMatch(step -> step.contains("KeyScan"))
+                .noneMatch(step -> step.contains("IntersectScan"));
+        assertThat(response.results()).isNotEmpty();
+        assertThat(response.results()).allSatisfy(hit -> assertThat(hit.score()).isNull());
+
+        // The two paths must agree on which documents match; they differ only in ordering.
+        SearchResponse byRating = api.search(query + "&sort=rating&limit=100");
+        SearchResponse byScore = api.search(query + "&limit=100");
+        assertThat(byRating.count()).as("result set outgrew the page - comparison invalid")
+                .isLessThan(100);
+        assertThat(ids(byRating)).isEqualTo(ids(byScore));
+    }
+
+    private static Set<String> ids(SearchResponse response) {
+        return response.results().stream().map(PlaceHit::id).collect(Collectors.toSet());
+    }
+
+    @Test
     @DisplayName("every filter combination goes through the index it claims")
     void plansMatchWhatTheApiReports() {
         Map<String, String> expectations = Map.of(
                 "q=cafe", "IndexFtsSearch(places_text_idx)",
                 "lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_geo_idx)",
                 "q=cafe&lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_combined_idx)",
+                "q=cafe&lat=51.5074&lon=-0.1278&distance=5km&sort=rating", "KeyScan",
                 "category=Museum", "idx_places_category_rating",
                 "category=Museum&minRating=4", "idx_places_category_rating",
                 "minRating=4.5", "idx_places_rating",
