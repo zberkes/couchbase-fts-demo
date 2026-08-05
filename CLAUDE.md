@@ -24,8 +24,9 @@ cd couchbase-fts-demo
 ./gradlew compileJava
 ./gradlew test                        # PlaceSearchIntegrationTest: own Couchbase via
                                       # Testcontainers, 1k documents, ~75s, no prerequisites
-./gradlew smokeTest                   # FullDatasetSmokeTest against the running instance and
-                                      # its 20k documents, ~5s; skips if :8091 is not up
+./gradlew smokeTest                   # FullDatasetSmokeTest against a running instance and
+                                      # its 20k documents, ~5s; aborts if unreachable
+./gradlew smokeTest -Pcouchbase.connectionString=couchbase://n1,n2,n3   # another cluster
 ./gradlew test --tests '*PlaceSearchIntegrationTest.textSearch'   # single test
 
 # see the generated N1QL
@@ -93,6 +94,22 @@ The app splits into four packages under `zoli.couchbaseftsdemo`:
 Keyspace and index names come from `app.search.*` and are validated against
 `[A-Za-z0-9_.\-%]+` at startup, because they are interpolated into the statement rather than
 bound as parameters.
+
+**Nothing is pinned to `localhost` or to a fixed name.** The connection string is
+`${COUCHBASE_CONNECTION_STRING:couchbase://localhost}`, and `FullDatasetSmokeTest` resolves
+the same value through `ClusterUnderTest` (system property -> env var -> local default),
+feeding it to Spring via `@DynamicPropertySource`. Its reachability precondition is a plain
+TCP connect to the first seed node, not an HTTP call to `:8091`, because a TLS-only managed
+cluster answers on a different port behind a certificate. The suite also takes the keyspace
+and index names from `SearchProperties` and the expected document count from
+`SeedProperties` - do not reintroduce literals there, they are what makes it portable.
+
+`app.provision.fts.index-partitions` / `.num-replicas` override the `planParams` of FTS
+indexes **at creation time only**. The JSON files say one partition, no replica, which puts
+the whole index on a single search node - correct here, wrong on a cluster where several
+nodes run the search service. Multi-node distribution itself is untested in this repo (the
+dev cluster is a single node); what is tested is that the configured value reaches the
+server (`PlaceSearchIntegrationTest.ftsPlanParamsAreApplied`).
 
 ## Query-planner constraints (do not "clean these up")
 

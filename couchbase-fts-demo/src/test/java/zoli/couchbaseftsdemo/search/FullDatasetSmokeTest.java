@@ -3,11 +3,9 @@ package zoli.couchbaseftsdemo.search;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.abort;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -21,29 +19,47 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
 import com.couchbase.client.java.Cluster;
 
+import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
+import zoli.couchbaseftsdemo.seed.SeedProperties;
+
 /**
- * Runs against the real, already-populated local instance - {@code docker compose up -d}
- * plus one application start. It asserts the things only the full dataset can show: that
- * the seeded volume is there and fully indexed, that geo radii isolate cities cleanly, and
- * that scores survive on a result set big enough for the planner to get clever.
+ * Runs against a real, already-populated cluster - by default the local
+ * {@code docker compose up -d} one, but any cluster reachable from here will do; see
+ * {@link ClusterUnderTest}. It asserts the things only the full dataset can show: that the
+ * seeded volume is there and fully indexed, that geo radii isolate cities cleanly, and that
+ * scores survive on a result set big enough for the planner to get clever.
+ * <p>
+ * Nothing here is pinned to a hostname, a keyspace or an index name: the keyspace and index
+ * names come from {@code app.search.*} and the expected document count from
+ * {@code app.seed.target-count}, so pointing the suite at another cluster needs no edit.
  * <p>
  * Excluded from {@code ./gradlew test}; run it with {@code ./gradlew smokeTest}. It aborts
- * rather than fails if Couchbase is not up, so it never turns a missing environment into a
- * red build.
+ * rather than fails when the cluster is unreachable, so it never turns a missing
+ * environment into a red build.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        // Point at the running instance and touch nothing: the data and indexes are the fixture.
-        "spring.couchbase.connection-string=couchbase://localhost",
+        // Touch nothing: the data and indexes are the fixture, not something to create.
         "app.provision.enabled=false",
         "app.seed.enabled=false"
 })
 @Tag("smoke")
 class FullDatasetSmokeTest {
 
-    private static final int EXPECTED_DOCUMENTS = 20_000;
+    /**
+     * The same value the application will connect with, resolved before the Spring context
+     * exists so the precondition below can run without it.
+     */
+    @DynamicPropertySource
+    static void couchbaseProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.couchbase.connection-string", ClusterUnderTest::connectionString);
+        ClusterUnderTest.username().ifPresent(u -> registry.add("spring.couchbase.username", () -> u));
+        ClusterUnderTest.password().ifPresent(p -> registry.add("spring.couchbase.password", () -> p));
+    }
 
     @LocalServerPort
     private int port;
@@ -51,44 +67,63 @@ class FullDatasetSmokeTest {
     @Autowired
     private Cluster cluster;
 
+    @Autowired
+    private SearchProperties searchProperties;
+
+    @Autowired
+    private SeedProperties seedProperties;
+
     private SearchApiClient api;
+
+    private long expectedDocuments() {
+        return seedProperties.targetCount();
+    }
+
+    /** The plan entries PlaceSearchService reports for an FTS scan and for a WITH binding. */
+    private static String ftsScan(String index) {
+        return "IndexFtsSearch(" + index + ")";
+    }
+
+    private static String subquery(String index) {
+        return "SubquerySearch(" + index + ")";
+    }
 
     @BeforeEach
     void setUpClient() {
         api = new SearchApiClient(port);
     }
 
+    /**
+     * A plain TCP connect, not an HTTP probe: it is the one check that works the same for a
+     * local {@code couchbase://} cluster and a TLS-only managed one, where the management
+     * port differs and the certificate would need trusting first.
+     */
     @BeforeAll
-    static void requireRunningCouchbase() {
-        try (HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(2)).build()) {
-            HttpResponse<Void> response = client.send(
-                    HttpRequest.newBuilder(URI.create("http://localhost:8091/pools"))
-                            .timeout(Duration.ofSeconds(2)).GET().build(),
-                    HttpResponse.BodyHandlers.discarding());
-            // 401 is the healthy answer once a cluster admin exists.
-            if (response.statusCode() >= 500) {
-                abort("Couchbase on :8091 answered " + response.statusCode());
-            }
-        } catch (Exception ex) {
-            abort("No Couchbase on localhost:8091 - run 'docker compose up -d' first (" + ex + ")");
+    static void requireReachableCluster() {
+        ClusterUnderTest.Endpoint endpoint = ClusterUnderTest.firstSeed();
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()), 2000);
+        } catch (IOException ex) {
+            abort("No Couchbase at %s:%d (from %s) - run 'docker compose up -d', or point the suite "
+                    .formatted(endpoint.host(), endpoint.port(), ClusterUnderTest.connectionString())
+                    + "elsewhere with -Pcouchbase.connectionString=... (" + ex + ")");
         }
     }
 
     @Test
     @DisplayName("the full dataset is present and every FTS index has caught up")
     void datasetIsFullyIndexed() {
-        long documents = cluster.query("SELECT RAW COUNT(*) FROM `demo`.`app`.`documents`")
+        long documents = cluster.query("SELECT RAW COUNT(*) FROM " + searchProperties.keyspace())
                 .rowsAs(Long.class).getFirst();
-        assertThat(documents).isEqualTo(EXPECTED_DOCUMENTS);
+        assertThat(documents).isEqualTo(expectedDocuments());
 
-        assertThat(cluster.searchIndexes().getIndexedDocumentsCount("places_text_idx"))
+        assertThat(cluster.searchIndexes().getIndexedDocumentsCount(searchProperties.textIndex()))
                 .as("text index still ingesting - wait for it before trusting the rest")
-                .isEqualTo(EXPECTED_DOCUMENTS);
-        assertThat(cluster.searchIndexes().getIndexedDocumentsCount("places_geo_idx"))
-                .isEqualTo(EXPECTED_DOCUMENTS);
-        assertThat(cluster.searchIndexes().getIndexedDocumentsCount("places_combined_idx"))
-                .isEqualTo(EXPECTED_DOCUMENTS);
+                .isEqualTo(expectedDocuments());
+        assertThat(cluster.searchIndexes().getIndexedDocumentsCount(searchProperties.geoIndex()))
+                .isEqualTo(expectedDocuments());
+        assertThat(cluster.searchIndexes().getIndexedDocumentsCount(searchProperties.combinedIndex()))
+                .isEqualTo(expectedDocuments());
     }
 
     @Test
@@ -139,7 +174,7 @@ class FullDatasetSmokeTest {
 
         SearchResponse response = api.search(query + "&explain=true");
         assertThat(response.plan())
-                .anyMatch(step -> step.contains("IndexFtsSearch(places_combined_idx)"))
+                .anyMatch(step -> step.contains(ftsScan(searchProperties.combinedIndex())))
                 .noneMatch(step -> step.contains("IntersectScan"));
         assertThat(response.results()).isNotEmpty();
         assertThat(response.results()).allSatisfy(hit -> assertThat(hit.score()).isNotNull());
@@ -154,8 +189,8 @@ class FullDatasetSmokeTest {
 
         SearchResponse response = api.search(query + "&sort=rating&limit=50&explain=true");
         assertThat(response.plan())
-                .anyMatch(step -> step.contains("SubquerySearch(places_text_idx)"))
-                .anyMatch(step -> step.contains("SubquerySearch(places_geo_idx)"))
+                .anyMatch(step -> step.contains(subquery(searchProperties.textIndex())))
+                .anyMatch(step -> step.contains(subquery(searchProperties.geoIndex())))
                 .anyMatch(step -> step.contains("KeyScan"))
                 .noneMatch(step -> step.contains("IntersectScan"));
         assertThat(response.results()).isNotEmpty();
@@ -177,14 +212,14 @@ class FullDatasetSmokeTest {
     @DisplayName("every filter combination goes through the index it claims")
     void plansMatchWhatTheApiReports() {
         Map<String, String> expectations = Map.of(
-                "q=cafe", "IndexFtsSearch(places_text_idx)",
-                "lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_geo_idx)",
-                "q=cafe&lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_combined_idx)",
+                "q=cafe", ftsScan(searchProperties.textIndex()),
+                "lat=51.5074&lon=-0.1278&distance=5km", ftsScan(searchProperties.geoIndex()),
+                "q=cafe&lat=51.5074&lon=-0.1278&distance=5km", ftsScan(searchProperties.combinedIndex()),
                 "q=cafe&lat=51.5074&lon=-0.1278&distance=5km&sort=rating", "KeyScan",
-                "category=Museum", "idx_places_category_rating",
-                "category=Museum&minRating=4", "idx_places_category_rating",
-                "minRating=4.5", "idx_places_rating",
-                "maxRating=2", "idx_places_rating");
+                "category=Museum", CouchbaseProvisioner.CATEGORY_RATING_INDEX,
+                "category=Museum&minRating=4", CouchbaseProvisioner.CATEGORY_RATING_INDEX,
+                "minRating=4.5", CouchbaseProvisioner.RATING_INDEX,
+                "maxRating=2", CouchbaseProvisioner.RATING_INDEX);
 
         expectations.forEach((query, expectedOperator) -> {
             SearchResponse response = api.search(query + "&limit=10&explain=true");

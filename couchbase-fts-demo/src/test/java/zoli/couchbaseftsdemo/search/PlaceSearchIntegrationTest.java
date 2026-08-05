@@ -34,7 +34,12 @@ import com.couchbase.client.java.manager.search.SearchIndex;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "app.seed.target-count=" + PlaceSearchIntegrationTest.DOCUMENT_COUNT,
-        "app.seed.batch-size=100"
+        "app.seed.batch-size=100",
+        // Not the default (which is whatever the JSON files say), so that the override
+        // path is exercised: on a cluster where only some nodes run the search service,
+        // partitions are the only thing that spreads an index over them. Two partitions
+        // are legal on this single node and land on it together.
+        "app.provision.fts.index-partitions=" + PlaceSearchIntegrationTest.INDEX_PARTITIONS
 })
 @Testcontainers
 class PlaceSearchIntegrationTest {
@@ -42,6 +47,8 @@ class PlaceSearchIntegrationTest {
     // Big enough that intersecting a text term, a radius and a category still
     // leaves rows to assert on: 20 cities x 20 categories divides fast.
     static final int DOCUMENT_COUNT = 1_000;
+
+    static final int INDEX_PARTITIONS = 2;
 
     @Container
     static final CouchbaseContainer COUCHBASE = new CouchbaseContainer(
@@ -95,6 +102,19 @@ class PlaceSearchIntegrationTest {
                 .query("SELECT RAW name FROM system:indexes WHERE keyspace_id = 'documents'")
                 .rowsAs(String.class);
         assertThat(gsi).contains("#primary", "idx_places_category_rating", "idx_places_rating");
+    }
+
+    @Test
+    @DisplayName("FTS indexes are created with the configured partition count")
+    void ftsPlanParamsAreApplied() {
+        // The definitions ship with one partition; app.provision.fts.index-partitions
+        // overrode it above. Getting this wrong on a real cluster is invisible until you
+        // notice one search node carrying every index on its own.
+        assertThat(cluster.searchIndexes().getAllIndexes())
+                .filteredOn(index -> index.name().startsWith("places_"))
+                .isNotEmpty()
+                .allSatisfy(index -> assertThat(index.planParams())
+                        .containsEntry("indexPartitions", INDEX_PARTITIONS));
     }
 
     @Test

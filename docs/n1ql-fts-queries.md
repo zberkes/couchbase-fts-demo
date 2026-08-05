@@ -394,6 +394,12 @@ Key points for an index that `SEARCH()` can use from N1QL, in the JSON definitio
   matched whole. Getting this wrong is invisible until someone searches for `open-24-7` and
   gets nothing.
 - **`docvalues: true`** where you may want to sort or facet on the field later.
+- **`planParams` decide where the index lives.** `indexPartitions` is what spreads an index
+  across the nodes running the search service; the default of 1 puts all of it on one node
+  regardless of how many there are, and `numReplicas: 0` means losing that node loses the
+  index until it is rebuilt. A definition exported from a single-node dev cluster carries
+  those defaults, so treat them as environment configuration and override them per
+  deployment rather than shipping one file per cluster size.
 - **Keep the mapping as small as the queries allow.** Beyond index size, the mapping sets the
   price of a re-check when one is forced (Rule 4): a mapping covering a long description and
   a review array costs ~10 ms per document there, a single geopoint ~0.2 ms.

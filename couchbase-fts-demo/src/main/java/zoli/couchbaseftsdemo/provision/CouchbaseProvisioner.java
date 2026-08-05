@@ -151,7 +151,38 @@ public class CouchbaseProvisioner implements ApplicationRunner {
                 continue;
             }
             cluster.searchIndexes().upsertIndex(SearchIndex.fromJson(json.toString()));
-            log.info("FTS index '{}' created - it will index existing documents in the background.", name);
+            JsonObject planParams = json.getObject("planParams");
+            log.info("FTS index '{}' created ({} partition(s), {} replica(s)) - it will index "
+                    + "existing documents in the background.",
+                    name, planParams.get("indexPartitions"), planParams.get("numReplicas"));
+        }
+    }
+
+    /**
+     * Spreads the index across the search nodes, when configured to. The JSON files carry
+     * the single-node defaults (one partition, no replica); a cluster that runs the search
+     * service on several nodes needs at least one partition per such node, or the whole
+     * index is built and served by exactly one of them.
+     * <p>
+     * Only applied at creation time. Repartitioning an index that already exists means
+     * rebuilding it from scratch, which is not something a startup hook should decide to
+     * do - change it in the console, or drop the index and restart.
+     */
+    private void applyPlanParams(JsonObject json) {
+        ProvisionProperties.Fts fts = provisionProperties.fts();
+        if (!fts.overridesAnything()) {
+            return;
+        }
+        JsonObject planParams = json.getObject("planParams");
+        if (planParams == null) {
+            planParams = JsonObject.create();
+            json.put("planParams", planParams);
+        }
+        if (fts.indexPartitions() != null) {
+            planParams.put("indexPartitions", fts.indexPartitions());
+        }
+        if (fts.numReplicas() != null) {
+            planParams.put("numReplicas", fts.numReplicas());
         }
     }
 
@@ -170,6 +201,7 @@ public class CouchbaseProvisioner implements ApplicationRunner {
 
         JsonObject json = JsonObject.fromJson(raw);
         json.put("sourceName", properties.bucket());
+        applyPlanParams(json);
 
         JsonObject types = json.getObject("params").getObject("mapping").getObject("types");
         List<String> keys = List.copyOf(types.getNames());

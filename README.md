@@ -26,14 +26,17 @@ prepared bucket brings it to a working state.
 ```bash
 cd couchbase-fts-demo
 ./gradlew test        # self-contained: starts its own Couchbase, seeds 1k docs, ~75s
-./gradlew smokeTest   # against the running instance and its 20k docs, ~5s
+./gradlew smokeTest   # against a running instance and its 20k docs, ~5s
 ```
+
+`smokeTest` defaults to the local cluster but takes any other — see
+[Configuration](#pointing-the-smoke-test-at-another-cluster).
 
 `PlaceSearchIntegrationTest` needs nothing but Docker — Testcontainers hands the app a bare
 bucket, so it also covers the provisioner building the scope, collection and every index
 from scratch. `FullDatasetSmokeTest` is excluded from `test` and asserts what only the full
 dataset shows: per-city geo isolation, and that every filter combination goes through the
-index the API claims. It aborts rather than fails when nothing is listening on :8091.
+index the API claims. It aborts rather than fails when the cluster is unreachable.
 
 Both suites assert on the `explain=true` plan, so a change that silently stops using an
 index breaks the build instead of merely getting slower.
@@ -260,6 +263,63 @@ a fresh clone works without it; copy `.env.example` to override).
 statement and are validated against `[A-Za-z0-9_.\-%]+` at startup. The FTS definitions
 are authored against one keyspace and retargeted to the configured bucket/scope/collection
 when they are created.
+
+Nothing is pinned to `localhost`. Every value that changes between environments has an
+environment variable:
+
+| variable | default | notes |
+| --- | --- | --- |
+| `COUCHBASE_CONNECTION_STRING` | `couchbase://localhost` | comma-separated seed nodes; `couchbases://` for TLS |
+| `COUCHBASE_ADMINISTRATOR_USERNAME` / `_PASSWORD` | `admin` / `password123` | |
+| `COUCHBASE_BUCKET` / `_SCOPE` / `_COLLECTION` | `demo` / `app` / `documents` | |
+| `COUCHBASE_FTS_INDEX_PARTITIONS` | *(the JSON files' value: 1)* | see below |
+| `COUCHBASE_FTS_NUM_REPLICAS` | *(the JSON files' value: 0)* | |
+
+```bash
+COUCHBASE_CONNECTION_STRING=couchbase://node1,node2,node3 ./gradlew bootRun
+COUCHBASE_CONNECTION_STRING=couchbases://cb.example.com \
+  COUCHBASE_ADMINISTRATOR_USERNAME=svc COUCHBASE_ADMINISTRATOR_PASSWORD=... ./gradlew bootRun
+```
+
+Seed nodes do not have to run the search service — the SDK discovers the cluster topology
+and routes search and query work to the nodes that do.
+
+### Clusters where only some nodes run FTS
+
+The index definitions in `couchbase/fts/*.json` carry `indexPartitions: 1`, which is right
+for a single-node dev cluster and wrong everywhere else: **one partition means the whole
+index is built and served by one search node**, however many the cluster has. The others
+stay idle, and losing that node loses the index until it is rebuilt.
+
+`app.provision.fts.index-partitions` and `.num-replicas` override the `planParams` of every
+index this app creates. Set partitions to at least the number of search nodes, and one
+replica for availability:
+
+```bash
+COUCHBASE_FTS_INDEX_PARTITIONS=3 COUCHBASE_FTS_NUM_REPLICAS=1 ./gradlew bootRun
+```
+
+Both cost memory on the search nodes — and FTS is memory-hungry while building (see the
+note above about the quota). Left unset, the JSON values apply, so the local setup is
+unchanged.
+
+The override is applied **at creation only**. Repartitioning an existing index rebuilds it
+from scratch, which is not a decision a startup hook should make on its own; change it in
+the console, or drop the index and restart.
+
+### Pointing the smoke test at another cluster
+
+```bash
+./gradlew smokeTest                                                    # couchbase://localhost
+./gradlew smokeTest -Pcouchbase.connectionString=couchbase://n1,n2,n3
+COUCHBASE_CONNECTION_STRING=couchbases://cb.example.com ./gradlew smokeTest
+```
+
+`-Pcouchbase.username` / `-Pcouchbase.password` exist too, but prefer the environment
+variables for real credentials — a `-P` value lands in the process list. The suite reads
+the keyspace, the index names and the expected document count from the same configuration
+the app uses, so there is nothing else to line up. It aborts (does not fail) when the
+cluster is unreachable.
 
 To watch the generated N1QL:
 

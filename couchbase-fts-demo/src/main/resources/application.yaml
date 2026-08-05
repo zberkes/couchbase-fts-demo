@@ -2,7 +2,12 @@ spring:
   application:
     name: couchbase-fts-demo
   couchbase:
-    connection-string: couchbase://localhost
+    # Comma-separated seed nodes; the SDK discovers the rest of the cluster from any of
+    # them, so listing two or three is enough and guards against one being down at startup.
+    # Use couchbases:// for a TLS cluster (Capella and most managed offerings).
+    #   couchbase://node1,node2,node3   couchbases://cb.example.com
+    # Seed nodes need not run the search service - see app.provision.fts below.
+    connection-string: ${COUCHBASE_CONNECTION_STRING:couchbase://localhost}
     username: ${COUCHBASE_ADMINISTRATOR_USERNAME:admin}
     password: ${COUCHBASE_ADMINISTRATOR_PASSWORD:password123}
   data:
@@ -14,6 +19,16 @@ app:
   provision:
     # Creates the GSI and FTS indexes at startup if they are missing.
     enabled: true
+    fts:
+      # planParams for FTS indexes created from couchbase/fts/*.json. Left unset, the
+      # values in the JSON files apply (1 partition, no replica), which is right for a
+      # single-node dev cluster and wrong for anything else: one partition means the whole
+      # index lives on ONE search node no matter how many the cluster has.
+      # Set index-partitions to at least the number of nodes running the search service,
+      # and num-replicas to 1 for availability. Both cost memory on those nodes.
+      #   COUCHBASE_FTS_INDEX_PARTITIONS=3 COUCHBASE_FTS_NUM_REPLICAS=1
+      index-partitions: ${COUCHBASE_FTS_INDEX_PARTITIONS:}
+      num-replicas: ${COUCHBASE_FTS_NUM_REPLICAS:}
   seed:
     enabled: true
     target-count: 20000
