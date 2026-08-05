@@ -75,7 +75,7 @@ class FullDatasetSmokeTest {
     }
 
     @Test
-    @DisplayName("the full dataset is present and both FTS indexes have caught up")
+    @DisplayName("the full dataset is present and every FTS index has caught up")
     void datasetIsFullyIndexed() {
         long documents = cluster.query("SELECT RAW COUNT(*) FROM `demo`.`app`.`documents`")
                 .rowsAs(Long.class).getFirst();
@@ -85,6 +85,8 @@ class FullDatasetSmokeTest {
                 .as("text index still ingesting - wait for it before trusting the rest")
                 .isEqualTo(EXPECTED_DOCUMENTS);
         assertThat(cluster.searchIndexes().getIndexedDocumentsCount("places_geo_idx"))
+                .isEqualTo(EXPECTED_DOCUMENTS);
+        assertThat(cluster.searchIndexes().getIndexedDocumentsCount("places_combined_idx"))
                 .isEqualTo(EXPECTED_DOCUMENTS);
     }
 
@@ -126,17 +128,18 @@ class FullDatasetSmokeTest {
     }
 
     @Test
-    @DisplayName("a two-index query carries scores once the query shape has run before")
-    void scoresOnIntersectingIndexes() {
-        // Intersecting two FTS scans can return rows without a score on the first
-        // execution of a query shape; a repeat reliably has them. Asserting the first
-        // response here would be flaky, so warm up and assert the second - which is the
-        // behaviour callers actually get, and the reason sort=score is documented as
-        // best-effort when a geo filter is combined with a text search.
+    @DisplayName("text plus geo stays a single scan and scores on the first execution")
+    void textAndGeoUseTheCombinedIndex() {
+        // This used to be two intersecting FTS scans, which cost ~500ms on the full set
+        // and could return rows with no score at all on the first execution of a query
+        // shape. One conjuncts query over the combined index removes both problems -
+        // regressing to the intersect would show up as an IntersectScan here.
         String query = "q=cafe&lat=51.5074&lon=-0.1278&distance=25km&category=Cafe&limit=50";
-        api.search(query);
 
-        SearchResponse response = api.search(query);
+        SearchResponse response = api.search(query + "&explain=true");
+        assertThat(response.plan())
+                .anyMatch(step -> step.contains("IndexFtsSearch(places_combined_idx)"))
+                .noneMatch(step -> step.contains("IntersectScan"));
         assertThat(response.results()).isNotEmpty();
         assertThat(response.results()).allSatisfy(hit -> assertThat(hit.score()).isNotNull());
     }
@@ -147,6 +150,7 @@ class FullDatasetSmokeTest {
         Map<String, String> expectations = Map.of(
                 "q=cafe", "IndexFtsSearch(places_text_idx)",
                 "lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_geo_idx)",
+                "q=cafe&lat=51.5074&lon=-0.1278&distance=5km", "IndexFtsSearch(places_combined_idx)",
                 "category=Museum", "idx_places_category_rating",
                 "category=Museum&minRating=4", "idx_places_category_rating",
                 "minRating=4.5", "idx_places_rating",

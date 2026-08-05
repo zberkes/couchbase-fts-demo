@@ -11,6 +11,7 @@ public record SearchProperties(
         String collection,
         String textIndex,
         String geoIndex,
+        String combinedIndex,
         int defaultLimit,
         int maxLimit) {
 
@@ -27,6 +28,7 @@ public record SearchProperties(
         requireSafe(collection, "collection");
         requireSafe(textIndex, "textIndex");
         requireSafe(geoIndex, "geoIndex");
+        requireSafe(combinedIndex, "combinedIndex");
         if (defaultLimit <= 0) {
             defaultLimit = 20;
         }

@@ -26,6 +26,9 @@ import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
  * <ul>
  * <li>free text -> {@code SEARCH()} against the text FTS index</li>
  * <li>geo radius -> {@code SEARCH()} against the geo FTS index</li>
+ * <li>both together -> a single {@code SEARCH()} with a {@code conjuncts} query against
+ * the combined FTS index, which is an order of magnitude faster than intersecting the
+ * two - see {@link #ftsCondition}</li>
  * <li>category / rating -> ordinary N1QL predicates, backed by the
  * {@code idx_places_category_rating} GSI when no SEARCH() is present</li>
  * </ul>
@@ -61,32 +64,7 @@ public class PlaceSearchService {
         List<String> usedIndexes = new ArrayList<>();
         JsonObject params = JsonObject.create();
 
-        if (criteria.hasText()) {
-            // Unlike the geo query below, the text query stays a bound parameter: the
-            // planner still picks the FTS index for it (given the hint), and the search
-            // term is arbitrary user input that must never reach the statement text.
-            params.put("ftsText", JsonObject.create()
-                    .put("match", criteria.q())
-                    .put("operator", criteria.matchAll() ? "and" : "or"));
-            conditions.add("SEARCH(p, $ftsText, {\"index\": \"%s\", \"out\": \"%s\"})"
-                    .formatted(properties.textIndex(), TEXT_OUT));
-            usedIndexes.add(properties.textIndex());
-        }
-
-        if (criteria.hasGeo()) {
-            // The geo query has to be an inline literal, not a named parameter. The
-            // planner reads the query object at plan time to decide the geo FTS index
-            // applies; hand it a parameter and it silently falls back to a full
-            // PrimaryScan over the whole collection instead (measured: 777ms vs 6ms),
-            // and no USE INDEX hint talks it out of that. Inlining is safe here because
-            // lat/lon are range-checked finite doubles and distance is regex-validated,
-            // so neither can carry a quote. Double.toString() is locale-independent and
-            // always emits valid JSON.
-            conditions.add("SEARCH(p, {\"location\":{\"lon\":%s,\"lat\":%s},\"distance\":\"%s\",\"field\":\"location\"}, {\"index\": \"%s\", \"out\": \"%s\"})"
-                    .formatted(Double.toString(criteria.lon()), Double.toString(criteria.lat()),
-                            criteria.distance(), properties.geoIndex(), GEO_OUT));
-            usedIndexes.add(properties.geoIndex());
-        }
+        ftsCondition(criteria, conditions, usedIndexes, params);
 
         if (criteria.category() != null && !criteria.category().isBlank()) {
             conditions.add("p.category = $category");
@@ -129,6 +107,63 @@ public class PlaceSearchService {
 
         return new SearchResponse(hits.size(), criteria.limit(), criteria.offset(), tookMillis,
                 expectedIndexes(criteria, usedIndexes), plan, hits);
+    }
+
+    /**
+     * Adds the {@code SEARCH()} predicates, and records which FTS indexes they pin.
+     * <p>
+     * Text and geo together go to <em>one</em> index, not two. Two {@code SEARCH()} calls
+     * on the same keyspace force an {@code IntersectScan}, and the planner then re-checks
+     * both {@code search()} predicates in a {@code Filter} after the {@code Fetch} - once
+     * per surviving document, by rebuilding that document in memory according to each
+     * index mapping. A single scan skips that step entirely. The cost scales with the
+     * size of the intersection, not with the number of hits: 5 rows 39ms, 15 rows 153ms,
+     * 43 rows 507ms (~11ms per row, of which ~10ms is the text mapping - description plus
+     * every review, all fed into the {@code _all} composite field). The same query as one
+     * conjunction over the combined index is <b>30ms</b>. Sorting by score gets more
+     * reliable too: the missing-{@code SEARCH_SCORE()}-on-first-execution behaviour comes
+     * from the intersect, so it cannot happen on this path.
+     */
+    private void ftsCondition(SearchCriteria criteria, List<String> conditions,
+            List<String> usedIndexes, JsonObject params) {
+        if (criteria.hasText()) {
+            // The text query stays a bound parameter even inside the inlined conjunction
+            // below: it is arbitrary user input that must never reach the statement text.
+            // The planner does not need to see it - the geo conjunct next to it is enough
+            // for it to pick the FTS index (verified: IndexFtsSearch either way).
+            params.put("ftsText", JsonObject.create()
+                    .put("match", criteria.q())
+                    .put("operator", criteria.matchAll() ? "and" : "or"));
+        }
+
+        if (criteria.hasText() && criteria.hasGeo()) {
+            conditions.add("SEARCH(p, {\"conjuncts\":[$ftsText, %s]}, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(geoQuery(criteria), properties.combinedIndex(), TEXT_OUT));
+            usedIndexes.add(properties.combinedIndex());
+        } else if (criteria.hasText()) {
+            conditions.add("SEARCH(p, $ftsText, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(properties.textIndex(), TEXT_OUT));
+            usedIndexes.add(properties.textIndex());
+        } else if (criteria.hasGeo()) {
+            conditions.add("SEARCH(p, %s, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(geoQuery(criteria), properties.geoIndex(), GEO_OUT));
+            usedIndexes.add(properties.geoIndex());
+        }
+    }
+
+    /**
+     * The geo query has to be an inline literal, not a named parameter. The planner reads
+     * the query object at plan time to decide the geo FTS index applies; hand it a
+     * parameter and it silently falls back to a full PrimaryScan over the whole collection
+     * instead (measured: 777ms vs 6ms), and no USE INDEX hint talks it out of that.
+     * Inlining is safe here because lat/lon are range-checked finite doubles and distance
+     * is regex-validated, so neither can carry a quote. Double.toString() is
+     * locale-independent and always emits valid JSON.
+     */
+    private static String geoQuery(SearchCriteria criteria) {
+        return "{\"location\":{\"lon\":%s,\"lat\":%s},\"distance\":\"%s\",\"field\":\"location\"}"
+                .formatted(Double.toString(criteria.lon()), Double.toString(criteria.lat()),
+                        criteria.distance());
     }
 
     /**

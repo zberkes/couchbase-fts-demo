@@ -4,8 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A demo of driving **both Couchbase FTS indexes from inside N1QL** (`SEARCH()`), while
-`category`/`rating` stay ordinary N1QL predicates backed by GSI. Couchbase runs in Docker;
+A demo of driving **Couchbase FTS indexes from inside N1QL** (`SEARCH()`) — text, geo, or
+both at once — while `category`/`rating` stay ordinary N1QL predicates backed by GSI.
+Couchbase runs in Docker;
 a Spring Boot 4.1 / Java 25 app seeds ~20k documents and serves a search API.
 
 The repo root is `/home/zoli/work/vibe/couchbase`; the Gradle project lives in
@@ -44,16 +45,18 @@ Requires a **JDK 25**; the toolchain has no auto-provisioning, so the build fail
 
 ## Timing expectations
 
-Seeding 20k documents takes seconds, but **FTS indexing them takes ~3-6 minutes** afterwards.
-Searches return partial results until `…/api/index/<name>/count` reaches 20000 — do not
-conclude a query is broken before checking that. A full `down -v` → working state cycle is
-~10 minutes, so prefer re-running `couchbase-init` over wiping the volume.
+Seeding 20k documents takes seconds, but **FTS indexing them takes ~3-6 minutes per index**
+afterwards, and there are three. Searches return partial results until
+`…/api/index/<name>/count` reaches 20000 for all of them — do not conclude a query is broken
+before checking that. A full `down -v` → working state cycle is ~15 minutes, so prefer
+re-running `couchbase-init` over wiping the volume.
 
-**Never judge a missing `SEARCH_SCORE()` from a single run.** When `q` and `lat`/`lon` are
-combined, two FTS scans intersect and the first execution of a query shape can return rows
-with no score at all; repeating the identical query then returns every score (measured on
-unchanged data: 44/44 missing then 0, another term 23/37 then 0, a third 0 straight away).
-A single text scan does not do this. Re-run before investigating.
+**Never judge a missing `SEARCH_SCORE()` from a single run** on any query shape that puts two
+FTS scans into an `IntersectScan`: the first execution can return rows with no score at all,
+and repeating the identical query then returns every score (measured on unchanged data:
+44/44 missing then 0, another term 23/37 then 0, a third 0 straight away). A single FTS scan
+never does this, which is why the search service avoids the intersect entirely (see the
+combined index below).
 
 ## Architecture
 
@@ -76,8 +79,9 @@ The app splits into four packages under `zoli.couchbaseftsdemo`:
 - `seed` — `PlaceDataSeeder` (`@Order(1)`, after the provisioner because counting documents
   needs an index) tops the collection up to `app.seed.target-count`, skipping when already
   full.
-- `search` — `PlaceSearchService` builds one N1QL statement combining both FTS indexes and
-  the N1QL predicates. This is where the non-obvious behaviour lives.
+- `search` — `PlaceSearchService` builds one N1QL statement combining the FTS search with the
+  N1QL predicates, picking the text, geo or combined FTS index from which parameters arrived.
+  This is where the non-obvious behaviour lives.
 
 Keyspace and index names come from `app.search.*` and are validated against
 `[A-Za-z0-9_.\-%]+` at startup, because they are interpolated into the statement rather than
@@ -107,8 +111,16 @@ dataset; the comments in the file record the numbers, and README.md explains the
   text search are deliberately left unhinted so they can still use the GSI.
 - **`idx_places_rating` exists because `rating` is the second column** of
   `idx_places_category_rating` and so has no usable prefix on its own (214ms → 8ms).
+- **`q` + `lat`/`lon` emits one `SEARCH()` with a `conjuncts` query against
+  `places_combined_idx`, not two `SEARCH()` calls.** Two searches on the same alias force an
+  `IntersectScan`, after which the planner re-checks both `search()` predicates in a `Filter`
+  below the `Fetch` — rebuilding every surviving document in memory per index mapping. Cost
+  tracks the intersection size, not the hit count (5/15/43 rows → 39/153/507ms), and `LIMIT`
+  does not help. One scan: 510ms → 30ms, and no missing scores. Splitting this back into two
+  `SEARCH()` calls is the single most expensive change you can make here.
 
-Two `SEARCH()` calls on the same keyspace each need their own `out` name (`txt`, `geo`).
+Two `SEARCH()` calls on the same keyspace would each need their own `out` name — the reason
+`TEXT_OUT`/`GEO_OUT` exist — but the service now emits at most one per query.
 
 `expectedIndexes` in the response is derived from the predicates, not measured. If you change
 the predicate/index mapping, re-check it against reality with `explain=true`, which returns

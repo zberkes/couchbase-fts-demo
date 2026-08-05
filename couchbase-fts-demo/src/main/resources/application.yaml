@@ -24,5 +24,8 @@ app:
     collection: ${COUCHBASE_COLLECTION:documents}
     text-index: places_text_idx
     geo-index: places_geo_idx
+    # Text fields and the geopoint in one index, so a query using both is a single
+    # FTS scan instead of an IntersectScan (measured: 510ms -> 30ms).
+    combined-index: places_combined_idx
     default-limit: 20
     max-limit: 100

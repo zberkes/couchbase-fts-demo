@@ -30,29 +30,40 @@ longer be pushed into the search — see Rule 2 and §6. If a query is dominated
 filters and only lightly textual, indexing those scalars into the FTS index and doing it all
 in one `SEARCH()` is usually faster.
 
+Where two FTS predicates apply at once (text *and* geo, say), the choice is not "two indexes
+or one" but "one scan or two". Put both field kinds in one index and express the pair as a
+single `SEARCH()` with `conjuncts` — Rule 4 explains why the two-scan version is an order of
+magnitude slower.
+
 ## 2. Anatomy of the statement
 
 ```sql
 SELECT META(p).id AS id, p.name, p.rating,
-       SEARCH_SCORE(p.txt) AS score            -- (5)
+       SEARCH_SCORE(p.txt) AS score              -- (5)
 FROM   `bucket`.`scope`.`collection` AS p
-       USE INDEX (places_text_idx USING FTS)   -- (4)
-WHERE  SEARCH(p, $ftsText,                     -- (1) bound parameter
-              {"index": "places_text_idx", "out": "txt"})
-       AND SEARCH(p, {"location": {"lon": 19.04, "lat": 47.49},
-                      "distance": "25km", "field": "location"},
-              {"index": "places_geo_idx", "out": "geo"})   -- (2) inline literal
-       AND p.category = $category              -- (3) ordinary predicate
+       USE INDEX (places_combined_idx USING FTS) -- (4)
+WHERE  SEARCH(p, {"conjuncts": [                 -- (1) one search, not two (Rule 4)
+                    $ftsText,                    --     bound parameter
+                    {"location": {"lon": 19.04, "lat": 47.49},
+                     "distance": "25km", "field": "location"}  -- inline literal (Rule 1)
+                  ]},
+              {"index": "places_combined_idx", "out": "txt"})  -- (2)
+       AND p.category = $category                -- (3) ordinary predicate
 ORDER BY SEARCH_SCORE(p.txt) DESC
-LIMIT 50 OFFSET 0                              -- (6) literals
+LIMIT 50 OFFSET 0                                -- (6) literals
 ```
 
-1. **Query argument** — a query object, a query string, or a full search request.
+1. **Query argument** — a query object, a query string, or a full search request. Combine
+   several conditions with `conjuncts`/`disjuncts` inside *one* `SEARCH()`; a second
+   `SEARCH()` on the same alias is what Rule 4 is about.
 2. **Options** — `index` names the FTS index; `out` names this search's results (§7).
 3. Scalar predicates are plain SQL++ and are eligible for GSI.
 4. An index hint, needed for a reason that is not obvious (Rule 3).
 5. `SEARCH_SCORE(alias.outname)` is the relevance of that particular search.
 6. Literals, not parameters (Rule 2).
+
+Two `SEARCH()` calls against two indexes are legal and sometimes unavoidable (different
+keyspaces, an index you do not control). Read Rule 4 before choosing that shape.
 
 ## 3. The rules
 
@@ -133,12 +144,80 @@ deliberate trade: correct ranking costs you the GSI narrowing (§6).
 Apply the hint **only when a text search is present**. A query with no `SEARCH()` has no
 score to protect and should be left unhinted so it can use its GSI — that path is ~6 ms.
 
-### Rule 4 — Scores are not guaranteed when two FTS scans intersect
+### Rule 4 — Never put two `SEARCH()` calls on the same keyspace
 
-Rule 3's hint fixes the GSI case completely. It does **not** make scores unconditional when
-a geo filter puts a second `IndexFtsSearch` into the intersect. On identical, fully indexed
-data, the *first execution of a query shape* can return rows with no score; a repeat has
-them all:
+This is the rule with the largest effect on a query that filters by text *and* geo, and the
+one that is hardest to guess from the statement, because the statement looks natural:
+
+```sql
+WHERE SEARCH(p, $ftsText, {"index": "places_text_idx", "out": "txt"})
+  AND SEARCH(p, {…30km…},  {"index": "places_geo_idx",  "out": "geo"})
+```
+
+Two `SEARCH()` calls on the same alias force an `IntersectScan`, and the planner then
+**re-checks both `search()` predicates in a `Filter` after the `Fetch`**:
+
+```
+IntersectScan[IndexFtsSearch(text_idx), IndexFtsSearch(geo_idx)]
+  → Fetch → Filter(search(p, {…market…}) and search(p, {…30km…}))
+```
+
+Re-checking a `search()` predicate outside a scan means rebuilding the document in memory
+according to the FTS index mapping and running the query against it — once per surviving
+document, per index. That is the whole cost. It scales with the size of the **intersection**,
+not with the number of hits:
+
+```
+text + geo,  1 km →  0 rows →   5 ms
+text + geo,  5 km →  5 rows →  39 ms   (7.8 ms/row)
+text + geo, 10 km → 15 rows → 153 ms   (10.2 ms/row)
+text + geo, 30 km → 43 rows → 507 ms   (11.8 ms/row)
+```
+
+The per-row price is set by the index **mapping**, not by the query — a document has to be
+re-indexed either way:
+
+```
+geo × geo   (tiny mapping: one geopoint)       594 rows → 126 ms →  0.21 ms/row
+text × geo  (match on one field)                43 rows → 185 ms →  4.3  ms/row
+text × geo  (match on the _all composite)       43 rows → 507 ms → 11.8  ms/row
+```
+
+`LIMIT` does not help: `LIMIT 1` and `LIMIT 20` cost the same, because the intersection has to
+be computed before anything can be discarded.
+
+A **single** `SEARCH()` never pays this. The plan still shows the `search()` in the `Filter`,
+but at runtime the check is skipped, because every row provably came from that one scan:
+
+```
+text + category, 1020 rows fetched → 369 ms → 0.36 ms/row   (plain KV fetch, no re-check)
+```
+
+**The fix: one FTS index containing both the text fields and the geopoint, and one
+`SEARCH()` with a `conjuncts` query.**
+
+```sql
+WHERE SEARCH(p, {"conjuncts": [$ftsText,
+                               {"location": {"lon": 19.0402, "lat": 47.4979},
+                                "distance": "30km", "field": "location"}]},
+             {"index": "places_combined_idx", "out": "txt"})
+```
+
+Same 21 rows, `IndexFtsSearch(places_combined_idx)` and no `IntersectScan`:
+
+```
+two indexes, IntersectScan   →  510 ms
+one combined index           →   30 ms
+```
+
+Note that Rule 1 still holds and still composes: the geo conjunct is an **inline literal** so
+the planner can see it, while `$ftsText` stays a **bound parameter** inside the same inlined
+object. The planner does not need to see the text conjunct — the geo one next to it is enough
+for it to choose the FTS index (verified: `IndexFtsSearch` either way).
+
+**Scoring is the second reason.** With an `IntersectScan` of two FTS scans, the *first
+execution of a query shape* can return rows with no `SEARCH_SCORE()` at all on identical,
+fully indexed data; a repeat then has them all:
 
 ```
 term A, 1st run: 44 of 44 missing   2nd run: 0 missing
@@ -146,13 +225,15 @@ term B, 1st run: 23 of 37 missing   2nd run: 0 missing
 term C, 1st run:  0 missing
 ```
 
-Not deterministic, not tied to indexing having just finished. Consequences:
+Not deterministic, not tied to indexing having just finished. It disappears with the single
+scan, together with the cost. If you are stuck with the intersect, treat relevance sort as
+best-effort there, document it, and never assert "all rows scored" on a *single* execution in
+a test — warm the query up first, or the test is flaky (this is how it was found).
 
-- Treat relevance sort as **best-effort** when text and geo are combined; document it.
-- Never assert "all rows scored" on a single execution of a two-index query in a test — warm
-  the query up first, or the test is flaky (this is how it was found).
-- If ranking must be exact with a geo constraint, put the geopoint into the *same* FTS index
-  as the text fields and use one `SEARCH()` with a conjunction, instead of two.
+The price of the fix is a third FTS index to build and keep in memory. Weigh that against
+keeping two lean ones; going the other way — keeping *only* the combined index — costs
+nothing at query time, since a single scan is a single scan whichever fields the mapping
+happens to contain.
 
 ### Rule 5 — Composite GSI column order decides what is usable
 
@@ -193,6 +274,15 @@ Key points for an index that `SEARCH()` can use from N1QL, in the JSON definitio
   matched whole. Getting this wrong is invisible until someone searches for `open-24-7` and
   gets nothing.
 - **`docvalues: true`** where you may want to sort or facet on the field later.
+- **Keep the mapping as small as the queries allow.** Beyond index size, the mapping sets the
+  price of a re-check when one is forced (Rule 4): a mapping covering a long description and
+  a review array costs ~10 ms per document there, a single geopoint ~0.2 ms.
+
+**Which indexes to build** follows from which combinations of FTS predicates the API allows.
+Every combination that can arrive in one request wants an index that can serve it in one
+scan. A text index, a geo index and a combined text+geo index is a reasonable answer for an
+API where `q` and `lat`/`lon` are independently optional; a single combined index is a
+simpler one, at the cost of a fatter mapping on the text-only path.
 
 Ship the definitions as files in version control and create them from the application at
 startup (check existence, create if missing). Keeping them only in a provisioning script
@@ -223,11 +313,14 @@ behaviour is a 200 with the string treated as text.
 
 What determines cost, in order of impact:
 
-1. **Whether the `LIMIT` reached the scan.** If it did, you pay for ~`limit` documents. If a
+1. **Whether more than one `SEARCH()` is in play.** An `IntersectScan` of two FTS scans adds
+   a per-document re-check worth ~10 ms with a rich mapping (Rule 4) — an order of magnitude
+   above everything else on this list.
+2. **Whether the `LIMIT` reached the scan.** If it did, you pay for ~`limit` documents. If a
    post-filter follows the scan, the engine must fetch enough matches to satisfy the filter —
    potentially all of them.
-2. **How many documents the scan matched**, since each match may be fetched.
-3. **The sort.** Sorting on a non-indexed field forces the fetch of every matching document.
+3. **How many documents the scan matched**, since each match may be fetched.
+4. **The sort.** Sorting on a non-indexed field forces the fetch of every matching document.
 
 Representative timings (20 k docs, `limit=50`, warm):
 
@@ -237,10 +330,11 @@ Representative timings (20 k docs, `limit=50`, warm):
 | geo 2 km (20 matches) | ~7 ms | |
 | `rating` only, with its own index | ~8 ms | |
 | text only | ~18 ms | limit pushed into FTS |
+| **text + geo, one combined index** | **~30 ms** | one scan, then post-filter |
 | geo 25 km (~1000 matches) | ~145 ms | fetch dominates |
 | no filters at all | ~300 ms | primary scan + sort |
 | text + `category` + `rating` | ~350 ms | post-filter, no limit pushdown |
-| text + geo + filters | ~460 ms | two scans intersect, then post-filter |
+| ~~text + geo, two indexes~~ | ~~~510 ms~~ | intersect + per-document re-check (Rule 4) |
 
 The jump from 18 ms to 350 ms when a category filter is added is Rule 3's trade-off, not a
 bug. If that matters more than exact scoring, move the scalar fields into the FTS index and
@@ -276,6 +370,16 @@ every claim should be re-checked on a new version or a new dataset.
 `PrimaryScan3` in a plan that names an FTS index in its `SEARCH()` is the signature of
 Rule 1: the index was named but not used.
 
+`IntersectScan` over two `IndexFtsSearch` operators is the signature of Rule 4. The `Filter`
+below it will repeat both `search()` calls; with a single scan the same `Filter` text appears
+but costs nothing, so read the scan, not the filter.
+
+**Time a `COUNT(*)`, not just the rows.** `SELECT COUNT(*) … WHERE <predicates>` strips out
+projection, fetch and sort, so what remains is the scan and whatever the engine still has to
+do per document. Rule 4 was isolated exactly this way: single searches counted 1000 hits in
+5 ms, while the intersection of the same two counted 43 in 507 ms — no projection involved,
+so it could not be the fetch.
+
 **Compare against the FTS service directly.** `POST /api/index/<name>/query` on port 8094
 answers in ~1–2 ms. If the same predicate costs hundreds of milliseconds through N1QL, the
 difference is the N1QL side — pushdown, fetch or sort — not the index.
@@ -308,10 +412,14 @@ For a review, or as acceptance criteria in a spec.
 - [ ] `Double.toString()` (or an explicitly locale-independent format) for inlined numbers
 - [ ] `LIMIT`/`OFFSET` are validated integer literals, not parameters
 - [ ] `USE INDEX (… USING FTS)` present exactly when a text search is, and absent otherwise
-- [ ] Relevance sort documented as best-effort where two FTS scans can intersect
+- [ ] At most one `SEARCH()` per keyspace alias; multiple FTS conditions expressed as
+      `conjuncts`/`disjuncts` over an index that covers all the fields involved
+- [ ] An FTS index exists for every combination of FTS predicates the API allows
+- [ ] Relevance sort documented as best-effort anywhere two FTS scans still intersect
 - [ ] A GSI exists for every filter combination the API permits, including each filter alone
 - [ ] Unfiltered queries are either rejected or knowingly accepted as a full scan
-- [ ] `EXPLAIN` checked for every combination; no `PrimaryScan3` where an index was intended
+- [ ] `EXPLAIN` checked for every combination; no `PrimaryScan3` where an index was intended,
+      and no `IntersectScan` over two `IndexFtsSearch` operators
 - [ ] Plans asserted in tests, not just result rows
 - [ ] Index definitions in version control and created by the application, not only by a script
 - [ ] Keyspace and index names come from configuration and are validated at startup
@@ -325,6 +433,8 @@ For a review, or as acceptance criteria in a spec.
 | Query is orders of magnitude slower than the FTS service alone | Rule 1 (parameterised geo query) or Rule 2 (parameterised `LIMIT`) |
 | `EXPLAIN` shows `PrimaryScan3` despite naming an FTS index | Rule 1 |
 | Relevance order looks arbitrary; many rows have no score | Rule 3 (GSI joined the intersect) |
+| Adding a second `SEARCH()` costs 10× and `LIMIT` no longer helps | Rule 4 (per-document re-check after the intersect) |
+| Cost tracks the size of the intersection, not the number of hits | Rule 4 |
 | Scores missing on the first call, fine afterwards | Rule 4 (two FTS scans intersecting) |
 | One filter is fast, the same filter alone is slow | Rule 5 (not a prefix of the composite index) |
 | Search returns fewer results than expected right after a load | FTS still ingesting (§8) |

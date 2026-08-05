@@ -1,8 +1,9 @@
 # Couchbase FTS + N1QL demo
 
 A local Couchbase Server (Docker) plus a Spring Boot client that seeds ~20k documents
-and exposes a search API which drives **both FTS indexes from inside N1QL** via the
-`SEARCH()` function, while filtering on `category` / `rating` with plain N1QL.
+and exposes a search API which drives **FTS from inside N1QL** via the `SEARCH()` function —
+full text, geo radius, or both in one search — while filtering on `category` / `rating` with
+plain N1QL.
 
 ```
 .
@@ -11,8 +12,9 @@ and exposes a search API which drives **both FTS indexes from inside N1QL** via 
 ├── .env                        credentials + bucket/scope/collection names (gitignored)
 └── couchbase-fts-demo/         Spring Boot 4.1 app (Java 25, Gradle Kotlin DSL)
     └── src/main/resources/couchbase/fts/
-        ├── places_text_idx.json   FTS index over the text fields
-        └── places_geo_idx.json    FTS index over the geopoint
+        ├── places_text_idx.json      FTS index over the text fields
+        ├── places_geo_idx.json       FTS index over the geopoint
+        └── places_combined_idx.json  both, for queries that use text and geo at once
 ```
 
 The split is deliberate: the script only gets the cluster as far as an **empty
@@ -55,12 +57,10 @@ a restart ~0.2 s. Turn either off with `app.provision.enabled` / `app.seed.enabl
 
 Web console: <http://localhost:8091> (`admin` / `password123`).
 
-**FTS indexing of the 20k documents takes a few more minutes after seeding returns.**
-Until it finishes, searches return partial results — and for a short moment right after
-the document count reaches 20 000, `SEARCH_SCORE()` can still come back missing for some
-rows while the index settles. Check
-`curl -u admin:password123 localhost:8094/api/index/places_text_idx/count` before
-concluding anything is wrong.
+**FTS indexing of the 20k documents takes a few more minutes after seeding returns**, and
+there are three indexes to build. Until it finishes, searches return partial results. Check
+`curl -u admin:password123 localhost:8094/api/index/places_text_idx/count` (and
+`places_geo_idx`, `places_combined_idx`) before concluding anything is wrong.
 
 ## Data model
 
@@ -84,6 +84,7 @@ meaningful clusters rather than uniform noise.
 | --- | --- | --- |
 | `places_text_idx` | FTS | name, category, description, tags, address.\*, reviews.\* — all `include_in_all`, so an unqualified query searches every field |
 | `places_geo_idx` | FTS | `location` as `geopoint` |
+| `places_combined_idx` | FTS | the text fields **and** `location` — used when `q` and `lat`/`lon` arrive together, see note 5 |
 | `idx_places_category_rating` | GSI | `(category, rating)` |
 | `idx_places_rating` | GSI | `(rating)` — see note 4 |
 | `#primary` | GSI | primary |
@@ -98,7 +99,7 @@ meaningful clusters rather than uniform noise.
 | `matchAll` | `false` | `true` = all terms must match (AND) |
 | `category` | – | exact match, N1QL |
 | `minRating`, `maxRating` | – | range, N1QL |
-| `lat`, `lon` | – | must be given together; runs against `places_geo_idx` |
+| `lat`, `lon` | – | must be given together; runs against `places_geo_idx`, or `places_combined_idx` when `q` is also given |
 | `distance` | `10km` | `mm cm in yd ft m km mi`, e.g. `500m`, `2.5km` |
 | `sort` | `score` | `score` \| `rating` \| `name`; falls back to `rating` without `q` |
 | `limit` | `20` | capped at 100 |
@@ -141,8 +142,8 @@ The rules below are specific to this codebase. For the general technique — how
 `SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
 checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
 
-Four non-obvious things, all measured on this dataset. The first three are handled in
-`PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
+Five non-obvious things, all measured on this dataset. The first three and the fifth are
+handled in `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
 
 **1. A parameterised geo query silently disables the geo index.** The planner reads the
 FTS query object at plan time to decide whether the geo index applies. Passed as a named
@@ -166,13 +167,8 @@ full score coverage; category/rating become post-filters. Queries *without* a te
 are deliberately left unhinted so they can still use the GSI.
 
 The hint fixes the GSI case completely — a **single** FTS scan scores every row, whatever
-N1QL filters are stacked on top. It does *not* make scores unconditional when a geo filter
-puts a **second** FTS scan into the intersect: there, the first execution of a query shape
-can come back with `score` missing on some or all rows, and a repeat then has them all
-(measured on identical data: 44 of 44 missing, then 0; another term 23 of 37, then 0; a
-third 0 on the first try). So treat `sort=score` as best-effort when `q` and `lat`/`lon`
-are combined, and rely on it when only `q` is used. This is also why the test suite warms
-the query up before asserting scores on the two-index path.
+N1QL filters are stacked on top. What it cannot fix is a **second** FTS scan in the
+intersect; that is note 5.
 
 **4. `rating` alone could not use the composite index.** `idx_places_category_rating` is
 `(category, rating)`, so a rating-only filter has no usable prefix and the planner went
@@ -180,6 +176,23 @@ to `PrimaryScan3` over all 20k documents — **214 ms**, against 3–6 ms once a
 predicate let it use the composite index. That is what `idx_places_rating` is for: the
 same filter is now **8 ms**. Adding it did not perturb the other plans; `category` and
 `category + rating` still take the composite index.
+
+**5. Two `SEARCH()` calls on one keyspace cost an order of magnitude.** `q` plus `lat`/`lon`
+used to emit two `SEARCH()` calls against the two FTS indexes. That forces an
+`IntersectScan`, and the planner then re-checks *both* `search()` predicates in a `Filter`
+after the `Fetch` — which means rebuilding each surviving document in memory per index
+mapping. The cost tracks the size of the intersection, not the number of hits (5 rows 39 ms,
+15 rows 153 ms, 43 rows 507 ms), and `LIMIT` does not help: `limit=1` cost the same 510 ms
+as `limit=20`. A *single* FTS scan never pays this — the `Filter` still names the `search()`
+but the check is skipped, so 1020 fetched rows cost 369 ms, i.e. 0.36 ms each.
+
+`places_combined_idx` holds the text fields **and** the geopoint, so that case is now one
+`SEARCH()` with a `conjuncts` query: **510 ms → 30 ms**, same 21 results. The geo conjunct is
+still inlined (note 1) while `$ftsText` stays a bound parameter inside the inlined object —
+the planner only needs to see the geo half to pick the index. The old two-scan path also lost
+`SEARCH_SCORE()` non-deterministically on the first execution of a query shape (44 of 44
+missing then 0; another term 23 of 37 then 0; a third 0 straight away); with a single scan
+that cannot happen, so `sort=score` is now reliable on every path.
 
 ### Rough timings (20k docs, `limit=50`, warm)
 
@@ -189,10 +202,11 @@ same filter is now **8 ms**. Adding it did not perturb the other plans; `categor
 | geo 2 km | ~7 ms |
 | `rating` only | ~8 ms |
 | text only | ~18 ms |
+| text + geo (+ filters), combined index | ~30 ms |
 | geo 25 km (~1000 matches) | ~145 ms |
 | no filters at all (primary scan + sort) | ~300 ms |
 | text + `category` + `rating` | ~350 ms |
-| text + geo (+ filters) | ~460 ms |
+| ~~text + geo, two intersecting indexes~~ | ~~~510 ms~~ (see note 5) |
 
 The slower rows are inherent to this split: once N1QL post-filters an FTS result set, the
 `LIMIT` can no longer be pushed into the scan, so the engine fetches the matches it needs

@@ -79,7 +79,8 @@ class PlaceSearchIntegrationTest {
                 .atMost(Duration.ofMinutes(3))
                 .pollInterval(Duration.ofSeconds(2))
                 .until(() -> cluster.searchIndexes().getIndexedDocumentsCount("places_text_idx") >= DOCUMENT_COUNT
-                        && cluster.searchIndexes().getIndexedDocumentsCount("places_geo_idx") >= DOCUMENT_COUNT);
+                        && cluster.searchIndexes().getIndexedDocumentsCount("places_geo_idx") >= DOCUMENT_COUNT
+                        && cluster.searchIndexes().getIndexedDocumentsCount("places_combined_idx") >= DOCUMENT_COUNT);
     }
 
     @Test
@@ -88,7 +89,7 @@ class PlaceSearchIntegrationTest {
         Set<String> ftsIndexes = cluster.searchIndexes().getAllIndexes().stream()
                 .map(SearchIndex::name)
                 .collect(Collectors.toSet());
-        assertThat(ftsIndexes).contains("places_text_idx", "places_geo_idx");
+        assertThat(ftsIndexes).contains("places_text_idx", "places_geo_idx", "places_combined_idx");
 
         List<String> gsi = cluster
                 .query("SELECT RAW name FROM system:indexes WHERE keyspace_id = 'documents'")
@@ -167,29 +168,25 @@ class PlaceSearchIntegrationTest {
     }
 
     @Test
-    @DisplayName("both FTS indexes plus both N1QL filters in one query")
+    @DisplayName("text and geo together become one scan of the combined index")
     void allFourFiltersTogether() {
-        // A wide radius keeps the geo scan in the plan without narrowing the
-        // intersection to nothing on this small dataset.
+        // A wide radius keeps rows in the result without narrowing it to nothing on
+        // this small dataset.
         String query = "q=cafe&lat=47.4979&lon=19.0402&distance=3000km&category=Cafe&limit=50";
         SearchResponse response = api.search(query + "&explain=true");
 
-        assertThat(response.expectedIndexes()).containsExactly("places_text_idx", "places_geo_idx");
+        // One SEARCH() with a conjuncts query, not two intersecting scans: that is what
+        // keeps this off the Fetch-then-re-verify path (measured on 20k docs: 30ms
+        // against 510ms) and what makes the score below reliable on a first execution.
+        assertThat(response.expectedIndexes()).containsExactly("places_combined_idx");
         assertThat(response.plan())
-                .anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"))
-                .anyMatch(step -> step.contains("IndexFtsSearch(places_geo_idx)"));
+                .anyMatch(step -> step.contains("IndexFtsSearch(places_combined_idx)"))
+                .noneMatch(step -> step.contains("IntersectScan"));
         assertThat(response.results()).isNotEmpty();
-        assertThat(response.results())
-                .allSatisfy(hit -> assertThat(hit.category()).isEqualTo("Cafe"));
-
-        // Scores are deliberately not asserted on the response above. When two FTS index
-        // scans intersect, the first execution of a query shape can come back with
-        // SEARCH_SCORE() missing on some or all rows (measured: 44 of 44 once, 23 of 37
-        // for another term, 0 for a third) and a repeat then has them all. A single
-        // text-index scan does not do this - see textSearchWithFiltersKeepsScores.
-        assertThat(api.search(query).results())
-                .as("a repeated two-index query should carry scores")
-                .allSatisfy(hit -> assertThat(hit.score()).isNotNull());
+        assertThat(response.results()).allSatisfy(hit -> {
+            assertThat(hit.category()).isEqualTo("Cafe");
+            assertThat(hit.score()).isNotNull();
+        });
     }
 
     @Test
