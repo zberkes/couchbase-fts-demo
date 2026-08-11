@@ -34,6 +34,9 @@ public class PlaceSearchController {
      */
     private static final Pattern FIELD_PATH = Pattern.compile("[A-Za-z][A-Za-z0-9]*(\\.[A-Za-z][A-Za-z0-9]*)*");
 
+    private static final String QUERY_TYPE_OPTIONS =
+            "match, match_phrase, term, prefix, wildcard, regexp, fuzzy";
+
     private final PlaceSearchService searchService;
     private final SearchProperties properties;
 
@@ -46,6 +49,8 @@ public class PlaceSearchController {
     public SearchResponse search(
             @RequestParam(required = false) String q,
             @RequestParam(defaultValue = "false") boolean matchAll,
+            @RequestParam(defaultValue = "false") boolean includeAttributes,
+            @RequestParam(defaultValue = "match") String queryType,
             @RequestParam(required = false) String category,
             @RequestParam(required = false) Double minRating,
             @RequestParam(required = false) Double maxRating,
@@ -75,20 +80,23 @@ public class PlaceSearchController {
             throw badRequest("distance must be a number followed by mm, cm, in, yd, ft, m, km or mi (e.g. 10km)");
         }
 
+        SearchCriteria.QueryType parsedQueryType = parseQueryType(queryType, "queryType");
         ValidatedScalars scalars = validateScalars(minRating, maxRating, sort, limit, offset);
 
-        return searchService.search(new SearchCriteria(q, matchAll, List.of(), category, minRating, maxRating,
+        return searchService.search(new SearchCriteria(q, matchAll, includeAttributes, parsedQueryType,
+                List.of(), category, minRating, maxRating,
                 lat, lon, distance, scalars.sort(), scalars.limit(), offset, explain));
     }
 
     /**
-     * Field-scoped search: several independent {field, query} pairs, each matched against
-     * its own exact FTS field path and ANDed together - the way to search inside
-     * {@code attributes.*} (never reachable through plain {@code q} on the GET endpoint,
-     * see PlaceSearchService.TEXT_SEARCH_FIELDS), or to pin any other text field
-     * explicitly. No geo support in this endpoint: every field query already targets its
-     * own field, so there is no need for the GET endpoint's text+geo combination, and
-     * adding it would require generalising the key-intersect path for no confirmed need.
+     * Field-scoped search: several independent {field, query, queryType} triples, each
+     * matched against its own exact FTS field path with its own comparison mode and ANDed
+     * together - the way to search inside {@code attributes.*} (never reachable through
+     * plain {@code q} on the GET endpoint unless {@code includeAttributes=true}, see
+     * PlaceSearchService.TEXT_SEARCH_FIELDS), or to pin any other text field explicitly.
+     * No geo support in this endpoint: every field query already targets its own field, so
+     * there is no need for the GET endpoint's text+geo combination, and adding it would
+     * require generalising the key-intersect path for no confirmed need.
      */
     @PostMapping("/search")
     public SearchResponse searchByFields(@RequestBody FieldSearchRequest request) {
@@ -103,7 +111,9 @@ public class PlaceSearchController {
                     if (fq.query() == null || fq.query().isBlank()) {
                         throw badRequest("query must not be blank for field " + fq.field());
                     }
-                    return new SearchCriteria.FieldQuery(fq.field(), fq.query());
+                    SearchCriteria.QueryType type = parseQueryType(fq.queryType(),
+                            "queryType for field " + fq.field());
+                    return new SearchCriteria.FieldQuery(fq.field(), fq.query(), type);
                 })
                 .toList();
 
@@ -114,8 +124,9 @@ public class PlaceSearchController {
         boolean explain = request.explain() != null && request.explain();
         ValidatedScalars scalars = validateScalars(minRating, maxRating, sort, request.limit(), offset);
 
-        return searchService.search(new SearchCriteria(null, false, fieldQueries, request.category(),
-                minRating, maxRating, null, null, "10km", scalars.sort(), scalars.limit(), offset, explain));
+        return searchService.search(new SearchCriteria(null, false, false, SearchCriteria.QueryType.MATCH,
+                fieldQueries, request.category(), minRating, maxRating, null, null, "10km",
+                scalars.sort(), scalars.limit(), offset, explain));
     }
 
     @GetMapping("/{id}")
@@ -148,6 +159,20 @@ public class PlaceSearchController {
         effectiveLimit = Math.min(effectiveLimit, properties.maxLimit());
 
         return new ValidatedScalars(sortBy, effectiveLimit);
+    }
+
+    /** {@code null} defaults to {@code MATCH} - used for the POST endpoint's per-field
+     * queryType, which is optional. The GET endpoint always passes a non-null value
+     * (its own {@code @RequestParam} default is the string {@code "match"}). */
+    private static SearchCriteria.QueryType parseQueryType(String raw, String context) {
+        if (raw == null) {
+            return SearchCriteria.QueryType.MATCH;
+        }
+        try {
+            return SearchCriteria.QueryType.valueOf(raw.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw badRequest(context + " must be one of: " + QUERY_TYPE_OPTIONS);
+        }
     }
 
     private record ValidatedScalars(SearchCriteria.SortBy sort, int limit) {

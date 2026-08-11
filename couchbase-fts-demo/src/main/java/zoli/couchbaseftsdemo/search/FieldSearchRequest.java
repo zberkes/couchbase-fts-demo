@@ -18,6 +18,8 @@ public record FieldSearchRequest(
         Integer offset,
         Boolean explain) {
 
-    public record FieldQuery(String field, String query) {
+    /** {@code queryType} is optional (defaults to {@code match}) - one of match,
+     * match_phrase, term, prefix, wildcard, regexp, fuzzy; see SearchCriteria.QueryType. */
+    public record FieldQuery(String field, String query, String queryType) {
     }
 }

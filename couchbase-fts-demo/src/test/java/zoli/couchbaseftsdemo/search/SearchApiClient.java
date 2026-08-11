@@ -59,6 +59,16 @@ class SearchApiClient {
         return response.getBody();
     }
 
+    HttpStatusCode statusOfFields(Object requestBody) {
+        return client.post()
+                .uri(URI.create(baseUrl + "/api/places/search"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(requestBody)
+                .retrieve()
+                .toBodilessEntity()
+                .getStatusCode();
+    }
+
     HttpStatusCode statusOf(String rawQuery) {
         return client.get()
                 .uri(URI.create(baseUrl + "/api/places/search?" + rawQuery))

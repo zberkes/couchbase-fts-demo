@@ -79,7 +79,7 @@ If a count stops climbing and stays there, the FTS memory quota is too small —
 | `address` | `{street, city, region, postalCode, country}` | full text search |
 | `reviews[]` | `{author, rating, comment}` | full text search |
 | `location` | `{lon, lat}` | **FTS geopoint** |
-| `attributes` | freeform nested map, ≤3 levels, string leaves, keys not fixed | full text search, **field-scoped only** — `POST /api/places/search`, never plain `q`, see note 7 |
+| `attributes` | freeform nested map, ≤3 levels, string leaves, keys not fixed | full text search, field-scoped via `POST /api/places/search`; plain `q` on GET only if `includeAttributes=true`, see note 7 |
 | `rating`, `reviewCount`, `phone`, `website`, `createdAt` | scalars | N1QL filters |
 
 Locations are scattered ±0.15° around 20 real city centres, so geo queries return
@@ -103,7 +103,9 @@ meaningful clusters rather than uniform noise.
 | param | default | notes |
 | --- | --- | --- |
 | `q` | – | free text; runs against `places_text_idx` |
-| `matchAll` | `false` | `true` = all terms must match (AND) |
+| `matchAll` | `false` | `true` = all terms must match (AND); only affects `queryType=match` |
+| `includeAttributes` | `false` | `true` = `q` also searches inside `attributes.*` (via the FTS `_all` default field, which a dynamic mapping can't opt out of, see note 7); `false` keeps the default field list |
+| `queryType` | `match` | `match` \| `match_phrase` \| `term` \| `prefix` \| `wildcard` \| `regexp` \| `fuzzy` — see note 8. `term`/`prefix`/`wildcard`/`regexp` compare against raw (lower-cased) indexed terms, not analyzed text |
 | `category` | – | exact match, N1QL |
 | `minRating`, `maxRating` | – | range, N1QL |
 | `lat`, `lon` | – | must be given together; runs against `places_geo_idx`, or `places_combined_idx` when `q` is also given |
@@ -132,17 +134,20 @@ The full stored document, `404` if unknown.
 
 ### `POST /api/places/search`
 
-Field-scoped search: one or more independent `{field, query}` pairs, each matched against
-its own exact FTS field path and ANDed together. This is the only way to search inside
-`attributes.*` — plain `q` on the GET endpoint never does, see note 7 — but any mapped
-text field (existing or under `attributes.*`) can be named. No `lat`/`lon` here; everything
-else (`category`, `minRating`, `maxRating`, `sort`, `limit`, `offset`, `explain`) works the
-same as the GET endpoint.
+Field-scoped search: one or more independent `{field, query, queryType}` triples, each
+matched against its own exact FTS field path with its own comparison mode, ANDed together.
+This is the way to search inside `attributes.*` without `includeAttributes=true` on the GET
+endpoint (plain `q` there never does unless that flag is set, see note 7) — but any mapped
+text field (existing or under `attributes.*`) can be named. `queryType` is optional per
+entry, defaults to `match`, and accepts the same seven values as the GET endpoint's
+`queryType` (note 8). No `lat`/`lon` here; everything else (`category`, `minRating`,
+`maxRating`, `sort`, `limit`, `offset`, `explain`) works the same as the GET endpoint.
 
 ```json
 {
   "fieldQueries": [
     { "field": "attributes.amenities.wifi", "query": "free" },
+    { "field": "attributes.amenities.parking.type", "query": "gar", "queryType": "prefix" },
     { "field": "description", "query": "sea view" }
   ],
   "minRating": 4,
@@ -178,11 +183,12 @@ The rules below are specific to this codebase. For the general technique — how
 `SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
 checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
 
-Seven non-obvious things (six measured on **Couchbase 8.0.2**, and first found on 7.6.11 —
+Eight non-obvious things (six measured on **Couchbase 8.0.2**, and first found on 7.6.11 —
 [docs/n1ql-fts-queries.md §0](docs/n1ql-fts-queries.md) lists the two details that moved
-between the versions; note 7 is new and not yet re-measured after the later downgrade to
-8.0.0 running here — see the version note at the top of that doc). All but the fourth are
-handled in `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
+between the versions; notes 7 and 8 are newer and not yet re-measured after the later
+downgrade to 8.0.0 running here — see the version note at the top of that doc). All but the
+fourth are handled in `PlaceSearchService` and each is easy to reintroduce by "tidying up"
+the code.
 
 **1. A parameterised geo query silently disables the geo index.** The planner reads the
 FTS query object at plan time to decide whether the geo index applies. Passed as a named
@@ -276,7 +282,34 @@ the shared `_all` bag (possibly different original fields); now it requires all 
 *within one field*, since each `disjuncts` clause is matched independently. There is no
 allowlist restriction on the field-scoped `POST /api/places/search` endpoint (any mapped
 field, including `attributes.*`, can be targeted by name) — the `_all` shortcut is the only
-thing that had to be narrowed.
+thing that had to be narrowed, and it is still reachable on purpose via `includeAttributes=true`
+(`textQuery()` then queries the bare `_all` default field instead of the `disjuncts` list,
+since `attributes.*` has no single fixed name to add to that list but is always in `_all`
+regardless).
+
+**8. Seven comparison modes, only two of them analyzed.** `queryType` (GET) and each field
+query's `queryType` (POST) select the bleve/FTS query kind: `match`/`match_phrase` run the
+field's `standard` analyzer over the query text — same as at index time, so case and
+tokenization match automatically. `term`/`prefix`/`wildcard`/`regexp`/`fuzzy` compare
+directly against the *raw stored terms*, bypassing the analyzer entirely — `fuzzy` included:
+despite reading like a `match` variant, bleve's fuzzy query is a term query with an
+edit-distance bound, enumerating raw indexed terms via a Levenshtein automaton, not an
+analyzed one. Since the standard analyzer lower-cases everything at index time, a
+`queryType=term` query for `"Free"` will not match a document whose
+`attributes.amenities.wifi` was indexed from `"free"` — the caller has to lower-case first.
+This is genuine Couchbase FTS behaviour, not a bug this demo works around (see
+docs/n1ql-fts-queries.md §4b). `matchAll` only has an effect under `queryType=match`: the
+other six modes have no multi-token "operator" to combine.
+
+**`queryType=fuzzy` currently returns zero rows on Couchbase 8.0.0** whenever the statement
+needs a `Fetch` — i.e. whenever any field beyond `META().id`/`SEARCH_SCORE()` is projected,
+which this API always does. Measured directly: `IndexFtsSearch` alone (covered, `id` + score
+only) finds and scores the matches correctly; add a `Fetch` for `p.name` and the row count
+drops to 0 — for the *same* ids, which fetch normally with a separate `USE KEYS` query. Every
+other query kind (`match`, `match_phrase`, `term`, `prefix`, `wildcard`, `regexp`) works
+correctly through the same `Fetch`. This looks like a genuine server-side issue specific to
+`fuzzy` + `Fetch`, not application code — see docs/n1ql-fts-queries.md §4c for the full
+isolation and the version caveat (this has not been checked against 8.0.2, only 8.0.0).
 
 ### Rough timings (Couchbase 8.0.2, 20k docs, `limit=50`, warm)
 

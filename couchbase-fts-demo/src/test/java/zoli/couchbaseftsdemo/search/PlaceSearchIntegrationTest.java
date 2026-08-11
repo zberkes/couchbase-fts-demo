@@ -405,6 +405,81 @@ class PlaceSearchIntegrationTest {
         assertThat(loose.results()).isNotEmpty();
     }
 
+    @Test
+    @DisplayName("includeAttributes=true lets plain q reach attributes.*")
+    void includeAttributesOptsIntoAttributeSearch() {
+        Place fixture = saveFixture("Include Attributes Fixture",
+                Map.of("amenities", Map.of("wifi", "includeattrstoken")));
+        awaitIndexedByField("attributes.amenities.wifi", "includeattrstoken", fixture.getId());
+
+        SearchResponse excluded = api.search("q=includeattrstoken");
+        assertThat(excluded.results()).noneMatch(hit -> hit.id().equals(fixture.getId()));
+
+        SearchResponse included = api.search("q=includeattrstoken&includeAttributes=true");
+        assertThat(included.results()).anyMatch(hit -> hit.id().equals(fixture.getId()));
+    }
+
+    @Test
+    @DisplayName("queryType selects the FTS comparison mode")
+    void queryTypeSelectsComparisonMode() {
+        Place fixture = saveFixture("Query Type Fixture",
+                Map.of("amenities", Map.of("wifi", "querytypetoken")));
+        awaitIndexedByField("attributes.amenities.wifi", "querytypetoken", fixture.getId());
+
+        assertThat(matchesFixture(fixture, "q=querytypetoken&queryType=match_phrase")).isTrue();
+        assertThat(matchesFixture(fixture, "q=querytypetoken&queryType=term")).isTrue();
+        // term/prefix/wildcard/regexp compare raw, lower-cased indexed terms - an upper-case
+        // query does not match (docs/n1ql-fts-queries.md §4b).
+        assertThat(matchesFixture(fixture, "q=QUERYTYPETOKEN&queryType=term")).isFalse();
+        assertThat(matchesFixture(fixture, "q=querytype&queryType=prefix")).isTrue();
+        assertThat(matchesFixture(fixture, "q=querytype*&queryType=wildcard")).isTrue();
+        assertThat(matchesFixture(fixture, "q=querytype.*&queryType=regexp")).isTrue();
+    }
+
+    private boolean matchesFixture(Place fixture, String rawQuery) {
+        return api.search(rawQuery + "&includeAttributes=true").results().stream()
+                .anyMatch(hit -> hit.id().equals(fixture.getId()));
+    }
+
+    @Test
+    @DisplayName("POST field-scoped queries support a comparison mode per field")
+    void fieldScopedSearchSupportsQueryTypePerField() {
+        Place fixture = saveFixture("Field QueryType Fixture",
+                amenities("fieldqtypewifi", "fieldqtypeparking"));
+        awaitIndexedByField("attributes.amenities.wifi", "fieldqtypewifi", fixture.getId());
+
+        SearchResponse response = api.searchByFields(Map.of("fieldQueries", List.of(
+                Map.of("field", "attributes.amenities.wifi", "query", "fieldqtypewifi"),
+                Map.of("field", "attributes.amenities.parking.type", "query", "fieldqtypepark",
+                        "queryType", "prefix"))));
+
+        assertThat(response.results()).anyMatch(hit -> hit.id().equals(fixture.getId()));
+    }
+
+    @Test
+    @DisplayName("invalid queryType is rejected on both endpoints")
+    void invalidQueryTypeIsRejected() {
+        assertThat(api.statusOf("q=cafe&queryType=banana")).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(api.statusOfFields(Map.of("fieldQueries", List.of(
+                Map.of("field", "description", "query", "cafe", "queryType", "banana")))))
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    @DisplayName("queryType=fuzzy currently returns no rows through a Fetch (known Couchbase 8.0.0 issue, docs §4c)")
+    void fuzzyQueryTypeCurrentlyBroken() {
+        // IndexFtsSearch finds and scores fuzzy matches correctly (verified manually with a
+        // covered id+score-only query) - but the moment the statement also needs a Fetch for
+        // any other projected field, which this API's PROJECTION always does, every row is
+        // lost. Measured as a server-side defect on Couchbase 8.0.0, not application logic -
+        // see docs/n1ql-fts-queries.md §4c. Documented here so a Couchbase upgrade that fixes
+        // it makes this test fail loudly instead of the feature silently staying broken.
+        SearchResponse response = api.search("q=cafe&queryType=fuzzy&limit=5&explain=true");
+
+        assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"));
+        assertThat(response.results()).isEmpty();
+    }
+
     private Map<String, Object> amenities(String wifi, String parkingType) {
         Map<String, Object> parking = new LinkedHashMap<>();
         parking.put("type", parkingType);

@@ -253,36 +253,76 @@ public class PlaceSearchService {
      * need to see it: alone in a statement there is nothing else to choose, and next to the
      * geo conjunct the geo half is enough (verified: {@code IndexFtsSearch} either way).
      * <p>
-     * A disjunction over {@link #TEXT_SEARCH_FIELDS}, not a single unfielded match against
-     * {@code _all}. This changes {@code matchAll=true} semantics: "and" now means all query
-     * terms present <em>within one field</em>, not scattered across the old {@code _all}
-     * bag - stricter, but the only way to guarantee attributes.* is excluded (see
-     * {@link #TEXT_SEARCH_FIELDS}).
+     * A disjunction over {@link #TEXT_SEARCH_FIELDS} by default - not a single unfielded
+     * query against {@code _all} - which changes {@code matchAll=true} semantics for
+     * {@code queryType=match}: "and" now means all query terms present <em>within one
+     * field</em>, not scattered across the old {@code _all} bag - stricter, but the only
+     * way to guarantee attributes.* is excluded (see {@link #TEXT_SEARCH_FIELDS}).
+     * {@code includeAttributes=true} opts back into the plain {@code _all} default field
+     * instead (no {@code field} key at all): attributes.* has no single fixed name to list
+     * alongside {@link #TEXT_SEARCH_FIELDS}, but it is always in {@code _all} regardless
+     * (that is the whole reason the exclusion needs the disjuncts in the first place), so
+     * searching {@code _all} is exactly "everything, attributes included".
      */
     private static JsonObject textQuery(SearchCriteria criteria) {
+        if (criteria.includeAttributes()) {
+            return queryFor(criteria.queryType(), criteria.q(), null, criteria.matchAll());
+        }
         JsonArray disjuncts = JsonArray.create();
         for (String field : TEXT_SEARCH_FIELDS) {
-            disjuncts.add(JsonObject.create()
-                    .put("match", criteria.q())
-                    .put("field", field)
-                    .put("operator", criteria.matchAll() ? "and" : "or"));
+            disjuncts.add(queryFor(criteria.queryType(), criteria.q(), field, criteria.matchAll()));
         }
         return JsonObject.create().put("disjuncts", disjuncts);
     }
 
     /**
-     * One conjunct per requested field path, each pinning its own {@code field} - the
-     * per-field counterpart of {@link #textQuery}, used by the field-scoped POST search.
-     * Bound as a parameter for the same reason {@code $ftsText} is: it targets whichever
-     * FTS index is already selected (by the {@code USE INDEX} hint), unlike the geo query,
-     * which must be inlined so the planner can pick the index in the first place.
+     * One conjunct per requested field path, each pinning its own {@code field} and its own
+     * comparison mode - the per-field counterpart of {@link #textQuery}, used by the
+     * field-scoped POST search. Bound as a parameter for the same reason {@code $ftsText}
+     * is: it targets whichever FTS index is already selected (by the {@code USE INDEX}
+     * hint), unlike the geo query, which must be inlined so the planner can pick the index
+     * in the first place.
      */
     private static JsonObject fieldQueriesQuery(SearchCriteria criteria) {
         JsonArray conjuncts = JsonArray.create();
         for (SearchCriteria.FieldQuery fq : criteria.fieldQueries()) {
-            conjuncts.add(JsonObject.create().put("match", fq.query()).put("field", fq.field()));
+            conjuncts.add(queryFor(fq.type(), fq.query(), fq.field(), false));
         }
         return JsonObject.create().put("conjuncts", conjuncts);
+    }
+
+    /**
+     * Builds the FTS query object for one comparison mode. {@code field} may be
+     * {@code null} to fall back to the index's default field ({@code _all}) - only used by
+     * {@link #textQuery} when {@code includeAttributes=true}. {@code matchAll} only affects
+     * {@code MATCH}: bleve's other query types compare the text as a single unit (a phrase,
+     * a raw term, a pattern) and have no multi-token "operator" to combine.
+     * <p>
+     * {@code TERM}, {@code PREFIX}, {@code WILDCARD}, {@code REGEXP} and {@code FUZZY} are
+     * <b>not</b> run through the field's analyzer the way {@code MATCH}/{@code MATCH_PHRASE}
+     * are - they compare directly against the raw indexed terms, which for every text field
+     * here are lowercased by the standard analyzer at index time (yes, {@code FUZZY} too:
+     * it is a term query with a bounded edit distance, not an analyzed match - see
+     * docs/n1ql-fts-queries.md §4b). A query of {@code "Free"} will not match an indexed
+     * {@code "free"} under these modes; callers need to lower-case the query text
+     * themselves. This is real Couchbase FTS behaviour, not something to normalise away
+     * here.
+     */
+    private static JsonObject queryFor(SearchCriteria.QueryType type, String text, String field, boolean matchAll) {
+        JsonObject query = JsonObject.create();
+        switch (type) {
+            case MATCH -> query.put("match", text).put("operator", matchAll ? "and" : "or");
+            case MATCH_PHRASE -> query.put("match_phrase", text);
+            case TERM -> query.put("term", text);
+            case PREFIX -> query.put("prefix", text);
+            case WILDCARD -> query.put("wildcard", text);
+            case REGEXP -> query.put("regexp", text);
+            case FUZZY -> query.put("fuzzy", text).put("fuzziness", 2);
+        }
+        if (field != null) {
+            query.put("field", field);
+        }
+        return query;
     }
 
     /**

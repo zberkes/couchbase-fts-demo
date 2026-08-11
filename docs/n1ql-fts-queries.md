@@ -502,6 +502,81 @@ scores intact. Rule 1's inlining requirement is specifically about the planner c
 `USE INDEX` hint already pinned, so there is nothing for the planner to decide from the
 query object's shape.
 
+The `_all` shortcut this section narrows away is still reachable deliberately, opt-in, via
+`GET ...&includeAttributes=true`: `textQuery()` then builds a single query against the bare
+default field (no `"field"` key, same shape the pre-`attributes` version of this endpoint
+always used) instead of the `disjuncts` list, since `attributes.*` has no one fixed name to
+add there but is unconditionally in `_all` regardless of which leaf path matched.
+
+### 4b. Seven query kinds, one query-building function
+
+`PlaceSearchService.queryFor(type, text, field, matchAll)` is the single place that turns a
+`SearchCriteria.QueryType` into an FTS query object, shared by the GET endpoint's `q`
+(`textQuery()`) and the POST endpoint's per-field queries (`fieldQueriesQuery()`) alike -
+both call sites just supply a different `field` and get the same seven-way `switch`. Only
+`MATCH` carries an `"operator"` (and/or): bleve's other query kinds - `match_phrase`, `term`,
+`prefix`, `wildcard`, `regexp`, `fuzzy` - take the query text as one unit (a phrase, a raw
+term, a pattern), so there is no second token to combine it with.
+
+The kinds split into two families by whether the field's analyzer runs on the query text.
+**Correction:** an earlier version of this section put `fuzzy` in the analyzed family by
+analogy with `match` - wrong. bleve's fuzzy query is a *term* query with an edit-distance
+bound: it enumerates indexed terms within that distance via a Levenshtein automaton and
+OR-combines the matches, entirely against the raw term dictionary, with no analyzer step -
+see [bleve's query docs](https://blevesearch.com/docs/Query/). It belongs with `term` below.
+
+| Family | Kinds | Behaviour |
+| --- | --- | --- |
+| Analyzed | `match`, `match_phrase` | Query text goes through the same `standard` analyzer as the indexed content - case and tokenization match automatically |
+| Raw | `term`, `prefix`, `wildcard`, `regexp`, `fuzzy` | Query text is compared directly against the *stored* terms, which are already lower-cased by the standard analyzer at index time - an upper-case query will not match |
+
+This is not a bug to normalise away: it is what these query kinds mean in Couchbase FTS, and
+hiding it (e.g. by lower-casing every query server-side) would make `term`/`prefix` behave
+unlike a plain Couchbase FTS query does anywhere else. It is, however, an easy way to get a
+confusing zero-result query - worth an explicit line in any client using these two modes.
+`fuzzy` also being a raw/term-dictionary query, rather than an analyzed one, is very likely
+relevant to §4c below: it is the only one of the seven kinds whose match list comes from
+*enumerating and merging multiple raw terms* rather than resolving directly to one, which is
+a plausible place for whatever the `Fetch`-stage defect turns out to be.
+
+### 4c. `fuzzy` + `Fetch` returns zero rows (measured on 8.0.0)
+
+Discovered while verifying §4b's seven kinds end to end: `queryType=fuzzy` reliably returns
+**0 rows** through this API, on every field, at every `fuzziness` (0, 1 and 2 all reproduce
+it) - not because nothing matches, but because the `Fetch` operator drops every row the FTS
+scan found. Isolated with `EXPLAIN` and a minimal repro against `places_text_idx`:
+
+```sql
+-- covered (id + score only, no Fetch in the plan) - finds and scores 3 rows correctly
+SELECT META(p).id AS id, SEARCH_SCORE(p.txt) AS score FROM `demo`.`app`.`documents` AS p
+USE INDEX (places_text_idx USING FTS)
+WHERE SEARCH(p, {"fuzzy":"fee","fuzziness":2}, {"index":"places_text_idx","out":"txt"})
+-- -> 3 results, plan: IndexFtsSearch -> Filter -> InitialProject
+
+-- same query, one extra projected field forces a Fetch - 0 results
+SELECT META(p).id AS id, p.name, SEARCH_SCORE(p.txt) AS score FROM `demo`.`app`.`documents` AS p
+USE INDEX (places_text_idx USING FTS)
+WHERE SEARCH(p, {"fuzzy":"fee","fuzziness":2}, {"index":"places_text_idx","out":"txt"})
+-- -> 0 results, plan: IndexFtsSearch -> Fetch -> Filter -> InitialProject
+```
+
+The same three ids the covered query returns are trivially fetchable by a plain
+`... USE KEYS [id1, id2, id3]` query with `p.name` projected - so the documents exist, are
+reachable by key, and the FTS scan itself found and scored them correctly. Only the
+`Fetch` step immediately downstream of an `IndexFtsSearch(fuzzy)` operator loses them. Ruled
+out as causes: the specific projected field (reproduces with just `p.name` alone, and with
+`p.attributes` alone), the `out` name (reproduces with it omitted), `ORDER BY` (reproduces
+with none), and an explicit vs. implicit `field` in the fuzzy query object (both reproduce).
+Every other query kind (`match`, `match_phrase`, `term`, `prefix`, `wildcard`, `regexp`)
+goes through the identical `IndexFtsSearch -> Fetch` shape without issue.
+
+This looks like a genuine server-side defect specific to `fuzzy`, not an application bug -
+but it has only been measured on **8.0.0** (this project downgraded from 8.0.2 mid-project;
+see the version note near the top of this file). Whether it reproduces on 8.0.2 is unverified.
+Treat `queryType=fuzzy` as broken until re-measured on a version where a Fetch after a fuzzy
+scan is confirmed to work, and re-check with `EXPLAIN` (the `IndexFtsSearch -> Fetch` shape
+above) rather than trusting a result count alone.
+
 ## 5. Security boundary
 
 | Part of the statement | Treatment |
@@ -657,6 +732,10 @@ For a review, or as acceptance criteria in a spec.
 - [ ] Tests wait for FTS ingestion; two-index score assertions warm up first
 - [ ] Any dynamically-mapped field is excluded from the default/`_all`-scoped search path
       (query a named field list instead), since it cannot opt out of `include_in_all` (§4a)
+- [ ] Non-analyzed query kinds (`term`/`prefix`/`wildcard`/`regexp`) documented as comparing
+      against raw, lower-cased indexed terms - not the field's analyzer output (§4b)
+- [ ] `queryType=fuzzy` re-verified with `EXPLAIN` on the target Couchbase version before
+      relying on it - confirmed broken (0 rows through any `Fetch`) on 8.0.0 (§4c)
 
 ## 10. Symptom → cause
 
@@ -676,4 +755,6 @@ For a review, or as acceptance criteria in a spec.
 | A tag or code never matches | `standard` analyzer where `keyword` was meant (§4) |
 | An unqualified search matches nothing | `include_in_all` not set on the fields (§4) |
 | An unqualified search matches a field it shouldn't | a dynamic sub-mapping's fields are always in `_all`, with no opt-out — search a named field list, not `_all` (§4a) |
+| `term`/`prefix`/`wildcard`/`regexp` query matches nothing an equivalent `match` would find | query text not lower-cased — these kinds bypass the analyzer and compare raw stored terms (§4b) |
+| `fuzzy` query returns 0 rows despite `EXPLAIN` showing `IndexFtsSearch` found matches | known 8.0.0 issue: `Fetch` after a fuzzy scan drops every row, even for ids that fetch fine by key (§4c) |
 | Query works locally, fails on a fresh environment | index created by hand, not by the application (§4) |
