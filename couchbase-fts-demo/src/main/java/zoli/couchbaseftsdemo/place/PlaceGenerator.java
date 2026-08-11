@@ -3,7 +3,9 @@ package zoli.couchbaseftsdemo.place;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 
@@ -53,6 +55,16 @@ public class PlaceGenerator {
             "wheelchair-accessible", "reservations-required", "budget-friendly", "luxury",
             "romantic", "quiet", "group-friendly", "late-night", "breakfast", "brunch");
 
+    private static final List<String> ATTRIBUTE_CATEGORIES = List.of("amenities", "hours", "policies");
+    private static final List<String> WIFI_OPTIONS = List.of("free", "paid", "none");
+    private static final List<String> PARKING_TYPES = List.of("street", "garage", "valet", "none");
+    private static final List<String> DAYS = List.of(
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday");
+    private static final List<String> TIME_RANGES = List.of(
+            "07:00-15:00", "08:00-18:00", "09:00-17:00", "09:00-22:00", "11:00-23:00", "closed");
+    private static final List<String> CANCELLATION_POLICIES = List.of(
+            "24h-notice", "48h-notice", "non-refundable", "free-cancellation");
+
     private final Faker faker = new Faker();
     private final Random random = new Random();
 
@@ -82,8 +94,58 @@ public class PlaceGenerator {
         place.setRating(Math.round((1 + random.nextDouble() * 4) * 10.0) / 10.0);
         place.setReviewCount(reviewCount);
         place.setReviews(generateReviews(reviewCount));
+        place.setAttributes(generateAttributes());
         place.setCreatedAt(Instant.now().minusSeconds(random.nextInt(60 * 60 * 24 * 365 * 3)));
         return place;
+    }
+
+    private Map<String, Object> generateAttributes() {
+        List<String> categories = new ArrayList<>(ATTRIBUTE_CATEGORIES);
+        Collections.shuffle(categories, random);
+        int n = 1 + random.nextInt(ATTRIBUTE_CATEGORIES.size());
+
+        Map<String, Object> attributes = new LinkedHashMap<>();
+        for (String category : categories.subList(0, n)) {
+            attributes.put(category, switch (category) {
+                case "amenities" -> generateAmenities();
+                case "hours" -> generateHours();
+                case "policies" -> generatePolicies();
+                default -> throw new IllegalStateException("unknown attribute category: " + category);
+            });
+        }
+        return attributes;
+    }
+
+    private Map<String, Object> generateAmenities() {
+        Map<String, Object> amenities = new LinkedHashMap<>();
+        amenities.put("wifi", WIFI_OPTIONS.get(random.nextInt(WIFI_OPTIONS.size())));
+        amenities.put("outdoorSeating", random.nextBoolean() ? "yes" : "no");
+        Map<String, Object> parking = new LinkedHashMap<>();
+        parking.put("available", random.nextBoolean() ? "yes" : "no");
+        parking.put("type", PARKING_TYPES.get(random.nextInt(PARKING_TYPES.size())));
+        amenities.put("parking", parking);
+        return amenities;
+    }
+
+    private Map<String, Object> generateHours() {
+        List<String> days = new ArrayList<>(DAYS);
+        Collections.shuffle(days, random);
+        int n = 3 + random.nextInt(DAYS.size() - 2);
+        Map<String, Object> hours = new LinkedHashMap<>();
+        for (String day : days.subList(0, n)) {
+            hours.put(day, TIME_RANGES.get(random.nextInt(TIME_RANGES.size())));
+        }
+        return hours;
+    }
+
+    private Map<String, Object> generatePolicies() {
+        Map<String, Object> policies = new LinkedHashMap<>();
+        policies.put("cancellation", CANCELLATION_POLICIES.get(random.nextInt(CANCELLATION_POLICIES.size())));
+        Map<String, Object> pets = new LinkedHashMap<>();
+        pets.put("allowed", random.nextBoolean() ? "yes" : "no");
+        pets.put("fee", random.nextBoolean() ? "0" : "10");
+        policies.put("pets", pets);
+        return policies;
     }
 
     private List<String> pickTags() {

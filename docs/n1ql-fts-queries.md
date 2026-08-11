@@ -13,6 +13,12 @@ of this is version-specific. Behaviour that depends on the query planner is vers
 statistics-sensitive: treat the *rules* as durable and the *numbers* as illustrative, and
 re-verify with `EXPLAIN` on your own data. §8 says how.
 
+**Version note.** The docker-compose files and the Testcontainers test now pin
+**8.0.0** (downgraded from 8.0.2 to match another environment), not yet re-measured. 8.0.0
+is an earlier patch of the same major/minor as everything below, so the rules almost
+certainly still hold, but none of the numbers or the §0 7.6.11-vs-8.0.2 comparison have been
+re-run on it — re-verify with `EXPLAIN` before trusting anything version-sensitive here.
+
 ## 0. What changed between 7.6.11 and 8.0.2
 
 Every rule below was re-measured on 8.0.2 after being established on 7.6.11. **All seven
@@ -460,12 +466,49 @@ app means one code path covers production, a developer machine and a Testcontain
 Rewrite `sourceName` and the `types` key from configuration when you load them, so the same
 file works against any bucket/scope/collection.
 
+### 4a. A dynamic sub-mapping can't opt out of `_all`
+
+Everything above assumes fixed, enumerable field names. When a field's keys genuinely are
+not known in advance (this codebase's `attributes`: freeform, ≤3 levels deep, keys that
+change over time), the only correct index-side answer is a dynamic sub-mapping —
+`"attributes": {"dynamic": true, "enabled": true}` under the type mapping's `properties`,
+plus `"index_dynamic": true` at the top of `mapping` (that flag gates *all* dynamic
+detection anywhere in the tree; everything else stays `"dynamic": false` and unaffected). A
+flattened array of `{path, value}` pairs was considered and rejected: Couchbase FTS/bleve
+has no nested-object query semantics, so a `conjuncts` of `path=X` and `value=Y` against an
+array field can match `path=X` from one element and `value=Y` from a different one — exactly
+the false-positive a field-scoped filter must not produce. A real nested object with dynamic
+detection gives every leaf its own true dotted-path field (`attributes.amenities.parking.type`),
+so no such cross-matching is possible.
+
+The cost: a dynamically detected field always gets `include_in_all: true` — verified against
+[bleve's field-mapping source](https://github.com/blevesearch/bleve/blob/master/mapping/field.go)
+and the [FTS child-field docs](https://docs.couchbase.com/server/7.2/fts/fts-type-mappings-add-child-field-include-in-all-field.html);
+unlike an explicit field (§4's `include_in_all: true` bullet), there is no per-subtree
+override to turn this off. If the index also backs an unqualified `{"match": "..."}` search
+(Rule 1's `_all` default field), that search will silently start matching inside the dynamic
+subtree too. The fix is at the query side, not the mapping side: stop relying on the
+implicit `_all` default and search a named `disjuncts` list of the fields that should be in
+scope instead (this codebase's `PlaceSearchService.TEXT_SEARCH_FIELDS`). That also changes
+what an `"operator": "and"` match means — "all terms within one field" instead of "all terms
+somewhere in the shared `_all` bag" — worth a regression test if anything depends on the old
+cross-field behaviour.
+
+The field-scoped query itself (one `match` per requested field path, `conjuncts`-joined for
+the POST endpoint) stays a **bound parameter**, unlike the geo query object (Rule 1) —
+verified with `explain=true`: `IndexFtsSearch(places_text_idx)`, no `PrimaryScan3` fallback,
+scores intact. Rule 1's inlining requirement is specifically about the planner choosing
+*between index candidates* at plan time; a field-scoped `match` targets whichever index the
+`USE INDEX` hint already pinned, so there is nothing for the planner to decide from the
+query object's shape.
+
 ## 5. Security boundary
 
 | Part of the statement | Treatment |
 | --- | --- |
 | text search term | **bound parameter** — never in statement text |
 | category, rating, any user-supplied scalar | **bound parameter** |
+| field-scoped query `field` and `query` (§4a) | **bound parameter**, inside the same JSON object as the text search term — both are structured JSON values, never concatenated into statement or FTS-query text. A `field` regex exists but is a UX check (clean 400 instead of a confusing empty result), not a security boundary — there is deliberately no allowlist |
 | lat / lon | inline, after finite + range validation (Rule 1) |
 | distance | inline, after regex validation |
 | limit / offset | inline, after integer + bound validation |
@@ -612,6 +655,8 @@ For a review, or as acceptance criteria in a spec.
 - [ ] Keyspace and index names come from configuration and are validated at startup
 - [ ] Hostile-input tests for the search term
 - [ ] Tests wait for FTS ingestion; two-index score assertions warm up first
+- [ ] Any dynamically-mapped field is excluded from the default/`_all`-scoped search path
+      (query a named field list instead), since it cannot opt out of `include_in_all` (§4a)
 
 ## 10. Symptom → cause
 
@@ -630,4 +675,5 @@ For a review, or as acceptance criteria in a spec.
 | Indexed document count freezes short of the total, no error | FTS memory quota too small for the build (§8) |
 | A tag or code never matches | `standard` analyzer where `keyword` was meant (§4) |
 | An unqualified search matches nothing | `include_in_all` not set on the fields (§4) |
+| An unqualified search matches a field it shouldn't | a dynamic sub-mapping's fields are always in `_all`, with no opt-out — search a named field list, not `_all` (§4a) |
 | Query works locally, fails on a fresh environment | index created by hand, not by the application (§4) |

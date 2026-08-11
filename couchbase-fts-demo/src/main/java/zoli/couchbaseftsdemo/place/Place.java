@@ -2,6 +2,7 @@ package zoli.couchbaseftsdemo.place;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.data.annotation.Id;
 import org.springframework.data.couchbase.core.mapping.Document;
@@ -15,7 +16,9 @@ import lombok.NoArgsConstructor;
 /**
  * A point of interest (restaurant, shop, hotel, ...). name/category/description/
  * tags/address/reviews are free text for FTS; location is a geopoint for FTS geo
- * queries.
+ * queries. attributes is a freeform, up-to-3-level-deep, string-leaved map (keys not
+ * fixed in advance) indexed via a dynamic FTS mapping and searchable only by exact
+ * field path through {@code POST /api/places/search} - see PlaceSearchService.
  */
 @Data
 @NoArgsConstructor
@@ -59,6 +62,9 @@ public class Place {
 
     @Field
     private List<Review> reviews;
+
+    @Field
+    private Map<String, Object> attributes;
 
     @Field
     private Instant createdAt;

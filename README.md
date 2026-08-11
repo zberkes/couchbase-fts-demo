@@ -79,6 +79,7 @@ If a count stops climbing and stays there, the FTS memory quota is too small —
 | `address` | `{street, city, region, postalCode, country}` | full text search |
 | `reviews[]` | `{author, rating, comment}` | full text search |
 | `location` | `{lon, lat}` | **FTS geopoint** |
+| `attributes` | freeform nested map, ≤3 levels, string leaves, keys not fixed | full text search, **field-scoped only** — `POST /api/places/search`, never plain `q`, see note 7 |
 | `rating`, `reviewCount`, `phone`, `website`, `createdAt` | scalars | N1QL filters |
 
 Locations are scattered ±0.15° around 20 real city centres, so geo queries return
@@ -88,9 +89,9 @@ meaningful clusters rather than uniform noise.
 
 | index | type | contents |
 | --- | --- | --- |
-| `places_text_idx` | FTS | name, category, description, tags, address.\*, reviews.\* — all `include_in_all`, so an unqualified query searches every field |
+| `places_text_idx` | FTS | name, category, description, tags, address.\*, reviews.\* — all `include_in_all`, so an unqualified query searches every field — **plus** `attributes.*` via a dynamic sub-mapping, field-scoped only, see note 7 |
 | `places_geo_idx` | FTS | `location` as `geopoint` |
-| `places_combined_idx` | FTS | the text fields **and** `location` — used when `q` and `lat`/`lon` arrive together, see note 5 |
+| `places_combined_idx` | FTS | the text fields, `location`, **and** `attributes.*` — used when `q` and `lat`/`lon` arrive together, see note 5 |
 | `idx_places_category_rating` | GSI | `(category, rating)` |
 | `idx_places_rating` | GSI | `(rating)` — see note 4 |
 | `#primary` | GSI | primary |
@@ -129,10 +130,39 @@ curl 'localhost:8080/api/places/search?minRating=4.5&explain=true' | jq '.expect
 
 The full stored document, `404` if unknown.
 
+### `POST /api/places/search`
+
+Field-scoped search: one or more independent `{field, query}` pairs, each matched against
+its own exact FTS field path and ANDed together. This is the only way to search inside
+`attributes.*` — plain `q` on the GET endpoint never does, see note 7 — but any mapped
+text field (existing or under `attributes.*`) can be named. No `lat`/`lon` here; everything
+else (`category`, `minRating`, `maxRating`, `sort`, `limit`, `offset`, `explain`) works the
+same as the GET endpoint.
+
+```json
+{
+  "fieldQueries": [
+    { "field": "attributes.amenities.wifi", "query": "free" },
+    { "field": "description", "query": "sea view" }
+  ],
+  "minRating": 4,
+  "sort": "score",
+  "explain": true
+}
+```
+
+```bash
+curl -s -X POST localhost:8080/api/places/search -H 'Content-Type: application/json' -d '
+  {"fieldQueries":[{"field":"attributes.amenities.wifi","query":"free"}]}'
+```
+
+Returns the same `SearchResponse` shape as the GET endpoint, with `attributes` populated
+on each hit.
+
 ### Examples
 
 ```bash
-# free text across every indexed field
+# free text across every indexed field except attributes.* — see note 7
 curl 'localhost:8080/api/places/search?q=bakery%20coffee&limit=5'
 
 # everything at once: text (FTS) + radius (FTS) + category & rating (N1QL)
@@ -148,10 +178,11 @@ The rules below are specific to this codebase. For the general technique — how
 `SEARCH()` with N1QL predicates, what to validate, how to read a plan, and a review
 checklist — see **[docs/n1ql-fts-queries.md](docs/n1ql-fts-queries.md)**.
 
-Six non-obvious things, all measured on this dataset on **Couchbase 8.0.2** (and first
-found on 7.6.11 — [docs/n1ql-fts-queries.md §0](docs/n1ql-fts-queries.md) lists the two
-details that moved between the versions). All but the fourth are handled in
-`PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
+Seven non-obvious things (six measured on **Couchbase 8.0.2**, and first found on 7.6.11 —
+[docs/n1ql-fts-queries.md §0](docs/n1ql-fts-queries.md) lists the two details that moved
+between the versions; note 7 is new and not yet re-measured after the later downgrade to
+8.0.0 running here — see the version note at the top of that doc). All but the fourth are
+handled in `PlaceSearchService` and each is easy to reintroduce by "tidying up" the code.
 
 **1. A parameterised geo query silently disables the geo index.** The planner reads the
 FTS query object at plan time to decide whether the geo index applies. Passed as a named
@@ -231,6 +262,21 @@ the combined index. `category`/`rating` deliberately remain ordinary predicates 
 third intersected id list: that is a wash when the predicate is selective (`category`, 72 ms
 vs 73 ms on a 978-row intersection) and loses when it is not (`rating >= 3.5`, 7816 ids,
 26 ms vs 14 ms).
+
+**7. A dynamically-mapped field can't opt out of `_all`.** `attributes` has to be indexed
+dynamically — its keys are not fixed in advance, so the mapping cannot enumerate them the
+way every other field is enumerated (§4 of docs/n1ql-fts-queries.md). But Couchbase
+FTS/bleve gives a dynamically detected field no `include_in_all` override: it always
+defaults to `true`, so once `attributes` is mapped in `places_text_idx`, plain `q`
+(unqualified, i.e. against `_all`) would start matching inside it too. Fixed by having
+`textQuery()` search a named `disjuncts` list of the known non-attribute fields instead of
+relying on the implicit `_all` default — see `PlaceSearchService.TEXT_SEARCH_FIELDS`. That
+also changes what `matchAll=true` means: it used to require all query terms *somewhere* in
+the shared `_all` bag (possibly different original fields); now it requires all terms
+*within one field*, since each `disjuncts` clause is matched independently. There is no
+allowlist restriction on the field-scoped `POST /api/places/search` endpoint (any mapped
+field, including `attributes.*`, can be targeted by name) — the `_all` shortcut is the only
+thing that had to be narrowed.
 
 ### Rough timings (Couchbase 8.0.2, 20k docs, `limit=50`, warm)
 

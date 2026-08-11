@@ -18,7 +18,7 @@
 # Console: http://172.28.0.11:8091
 
 x-node: &node
-  image: couchbase/server:8.0.2
+  image: couchbase/server:8.0.0
   networks: [cbnet]
   ulimits:
     nofile: { soft: 40960, hard: 40960 }
@@ -64,7 +64,7 @@ services:
     volumes: [cb6-data:/opt/couchbase/var]
 
   cluster-init:
-    image: couchbase/server:8.0.2
+    image: couchbase/server:8.0.0
     networks: [cbnet]
     depends_on:
       cb1: { condition: service_healthy }

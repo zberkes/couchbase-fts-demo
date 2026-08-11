@@ -3,11 +3,17 @@ package zoli.couchbaseftsdemo.search;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -26,6 +32,11 @@ import org.testcontainers.utility.DockerImageName;
 
 import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.manager.search.SearchIndex;
+
+import zoli.couchbaseftsdemo.place.Address;
+import zoli.couchbaseftsdemo.place.GeoPoint;
+import zoli.couchbaseftsdemo.place.Place;
+import zoli.couchbaseftsdemo.place.PlaceRepository;
 
 /**
  * End-to-end against a throwaway Couchbase, on a small dataset so FTS indexing finishes in
@@ -52,7 +63,7 @@ class PlaceSearchIntegrationTest {
 
     @Container
     static final CouchbaseContainer COUCHBASE = new CouchbaseContainer(
-            DockerImageName.parse("couchbase/server:8.0.2"))
+            DockerImageName.parse("couchbase/server:8.0.0"))
             .withCredentials("admin", "password123")
             .withBucket(new BucketDefinition("demo").withQuota(256).withPrimaryIndex(false))
             .withEnabledServices(CouchbaseService.KV, CouchbaseService.QUERY,
@@ -73,7 +84,20 @@ class PlaceSearchIntegrationTest {
     @Autowired
     private Cluster cluster;
 
+    @Autowired
+    private PlaceRepository repository;
+
     private SearchApiClient api;
+
+    /** Ids of fixture documents saved by {@link #saveFixture}, removed after each test so
+     * the seeded {@link #DOCUMENT_COUNT} invariant holds regardless of test order. */
+    private final List<String> fixtureIds = new ArrayList<>();
+
+    @AfterEach
+    void cleanUpFixtures() {
+        fixtureIds.forEach(repository::deleteById);
+        fixtureIds.clear();
+    }
 
     /**
      * Provisioning and seeding are done by the time the context is up, but FTS ingests
@@ -307,5 +331,128 @@ class PlaceSearchIntegrationTest {
     private long documentCount() {
         return cluster.query("SELECT RAW COUNT(*) FROM `demo`.`app`.`documents`")
                 .rowsAs(Long.class).getFirst();
+    }
+
+    @Test
+    @DisplayName("plain q never matches inside attributes, even when the term is genuinely indexed")
+    void textSearchExcludesAttributes() {
+        Place fixture = saveFixture("Attribute Exclusion Fixture",
+                Map.of("amenities", Map.of("wifi", "onlyfixturetoken")));
+        awaitIndexedByField("attributes.amenities.wifi", "onlyfixturetoken", fixture.getId());
+
+        SearchResponse response = api.search("q=onlyfixturetoken&explain=true");
+
+        assertThat(response.results()).noneMatch(hit -> hit.id().equals(fixture.getId()));
+    }
+
+    @Test
+    @DisplayName("POST field-scoped search matches an exact attributes path")
+    void fieldScopedSearchMatchesAttributePath() {
+        Place fixture = saveFixture("Field Scoped Match Fixture",
+                Map.of("amenities", Map.of("wifi", "onlyfixturewifitoken")));
+        awaitIndexedByField("attributes.amenities.wifi", "onlyfixturewifitoken", fixture.getId());
+
+        SearchResponse response = api.searchByFields(Map.of(
+                "fieldQueries", List.of(Map.of("field", "attributes.amenities.wifi", "query", "onlyfixturewifitoken")),
+                "explain", true));
+
+        assertThat(response.plan()).anyMatch(step -> step.contains("IndexFtsSearch(places_text_idx)"));
+        assertThat(response.results()).anyMatch(hit -> hit.id().equals(fixture.getId()));
+        assertThat(response.results()).allSatisfy(hit -> assertThat(hit.attributes()).isNotNull());
+    }
+
+    @Test
+    @DisplayName("field-scoped conjuncts do not cross-match values from different paths")
+    void fieldScopedSearchDoesNotCrossMatchPaths() {
+        Place fixtureA = saveFixture("Cross Match Fixture A", amenities("wifitokena", "parkingtokena"));
+        Place fixtureB = saveFixture("Cross Match Fixture B", amenities("wifitokenb", "parkingtokenb"));
+        // Both fixtures index concurrently on the server side - wait for both in one poll
+        // loop instead of two sequential waits, which would double the wall-clock budget
+        // for no reason.
+        Awaitility.await("both cross-match fixtures indexed")
+                .atMost(Duration.ofSeconds(90))
+                .pollInterval(Duration.ofSeconds(2))
+                .until(() -> isIndexedByField("attributes.amenities.wifi", "wifitokena", fixtureA.getId())
+                        && isIndexedByField("attributes.amenities.wifi", "wifitokenb", fixtureB.getId()));
+
+        // Mixed combination: A's wifi value with B's parking type. Matches neither fixture -
+        // this is the case a flattened {path, value} array could get wrong (Rule 4a).
+        SearchResponse mixed = api.searchByFields(Map.of("fieldQueries", List.of(
+                Map.of("field", "attributes.amenities.wifi", "query", "wifitokena"),
+                Map.of("field", "attributes.amenities.parking.type", "query", "parkingtokenb"))));
+        assertThat(mixed.results())
+                .noneMatch(hit -> hit.id().equals(fixtureA.getId()) || hit.id().equals(fixtureB.getId()));
+
+        // A's real combination: matches A only.
+        SearchResponse real = api.searchByFields(Map.of("fieldQueries", List.of(
+                Map.of("field", "attributes.amenities.wifi", "query", "wifitokena"),
+                Map.of("field", "attributes.amenities.parking.type", "query", "parkingtokena"))));
+        assertThat(real.results()).anyMatch(hit -> hit.id().equals(fixtureA.getId()));
+        assertThat(real.results()).noneMatch(hit -> hit.id().equals(fixtureB.getId()));
+    }
+
+    @Test
+    @DisplayName("matchAll requires both terms within one field, not just somewhere in the document")
+    void matchAllRequiresTermsWithinOneField() {
+        // No single field in the generated data contains both "cafe" (name/category) and
+        // "budapest" (address.city only) - the old _all-based "and" would have matched every
+        // Budapest cafe; the per-field disjuncts rewrite (see PlaceSearchService.textQuery)
+        // requires both terms in the same field, so nothing matches.
+        SearchResponse strict = api.search("q=cafe%20budapest&matchAll=true&limit=20");
+        assertThat(strict.results()).isEmpty();
+
+        SearchResponse loose = api.search("q=cafe%20budapest&matchAll=false&limit=20");
+        assertThat(loose.results()).isNotEmpty();
+    }
+
+    private Map<String, Object> amenities(String wifi, String parkingType) {
+        Map<String, Object> parking = new LinkedHashMap<>();
+        parking.put("type", parkingType);
+        Map<String, Object> amenities = new LinkedHashMap<>();
+        amenities.put("wifi", wifi);
+        amenities.put("parking", parking);
+        return Map.of("amenities", amenities);
+    }
+
+    /** Saves a minimal, otherwise-ordinary Place with the given attributes, tracked for
+     * automatic cleanup in {@link #cleanUpFixtures}. */
+    private Place saveFixture(String name, Map<String, Object> attributes) {
+        Place place = new Place();
+        place.setId("fixture-" + UUID.randomUUID());
+        place.setName(name);
+        place.setCategory("Cafe");
+        place.setDescription("fixture document for attributes tests");
+        place.setTags(List.of("fixture"));
+        place.setAddress(new Address("1 Test St", "Testville", "Test Region", "00000", "Testland"));
+        place.setLocation(new GeoPoint(19.0402, 47.4979));
+        place.setPhone("+1-000-0000000");
+        place.setWebsite("https://example.com");
+        place.setRating(4.0);
+        place.setReviewCount(0);
+        place.setReviews(List.of());
+        place.setAttributes(attributes);
+        place.setCreatedAt(Instant.now());
+        repository.save(place);
+        fixtureIds.add(place.getId());
+        return place;
+    }
+
+    /**
+     * Polls the field-scoped POST search until a freshly saved fixture is indexed. A brand
+     * new value on an already-mapped field path (measured against the dev stack: ~15-18s,
+     * not the sub-second latency a value update on a long-indexed field usually gets) is
+     * slower than the bulk-seeded {@link #awaitFullyIndexed}, so this gets its own, more
+     * patient budget.
+     */
+    private void awaitIndexedByField(String field, String value, String expectedId) {
+        Awaitility.await("fixture document indexed at " + field)
+                .atMost(Duration.ofSeconds(90))
+                .pollInterval(Duration.ofSeconds(2))
+                .until(() -> isIndexedByField(field, value, expectedId));
+    }
+
+    private boolean isIndexedByField(String field, String value, String expectedId) {
+        return api.searchByFields(Map.of("fieldQueries", List.of(Map.of("field", field, "query", value))))
+                .results().stream().anyMatch(hit -> hit.id().equals(expectedId));
     }
 }

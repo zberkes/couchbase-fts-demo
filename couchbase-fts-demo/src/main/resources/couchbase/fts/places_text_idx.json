@@ -27,7 +27,7 @@
       "default_field": "_all",
       "default_type": "_default",
       "docvalues_dynamic": false,
-      "index_dynamic": false,
+      "index_dynamic": true,
       "store_dynamic": false,
       "type_field": "_type",
       "default_mapping": {
@@ -226,6 +226,10 @@
                   ]
                 }
               }
+            },
+            "attributes": {
+              "dynamic": true,
+              "enabled": true
             }
           }
         }

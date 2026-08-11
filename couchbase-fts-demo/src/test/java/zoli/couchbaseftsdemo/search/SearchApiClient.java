@@ -9,6 +9,7 @@ import java.util.Map;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestClient;
 
@@ -44,6 +45,18 @@ class SearchApiClient {
 
     SearchResponse searchFor(String term) {
         return search("q=" + URLEncoder.encode(term, StandardCharsets.UTF_8));
+    }
+
+    SearchResponse searchByFields(Object requestBody) {
+        ResponseEntity<SearchResponse> response = client.post()
+                .uri(URI.create(baseUrl + "/api/places/search"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(requestBody)
+                .retrieve()
+                .toEntity(SearchResponse.class);
+        assertThat(response.getStatusCode()).as("POST /api/places/search %s", requestBody)
+                .isEqualTo(HttpStatus.OK);
+        return response.getBody();
     }
 
     HttpStatusCode statusOf(String rawQuery) {

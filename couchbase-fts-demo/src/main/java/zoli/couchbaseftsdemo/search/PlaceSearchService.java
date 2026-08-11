@@ -36,6 +36,9 @@ import zoli.couchbaseftsdemo.provision.CouchbaseProvisioner;
  * {@link #usesKeyIntersect}</li>
  * <li>category / rating -> ordinary N1QL predicates, backed by the
  * {@code idx_places_category_rating} GSI when no SEARCH() is present</li>
+ * <li>field-scoped queries (POST /api/places/search) -> one {@code SEARCH()} conjunct per
+ * requested field path, e.g. {@code attributes.amenities.wifi}, always ANDed since each
+ * pins a different field - see {@link #fieldQueriesQuery}</li>
  * </ul>
  * Each SEARCH() gets its own {@code out} name. That is not required to run - two
  * unnamed SEARCH() calls are accepted, and a bare {@code SEARCH_SCORE()} still returns
@@ -57,7 +60,7 @@ public class PlaceSearchService {
     /** Everything except the bulky description/reviews fields. */
     private static final String PROJECTION = """
             META(p).id AS id, p.name, p.category, p.tags, p.address, p.location, \
-            p.phone, p.website, p.rating, p.reviewCount""";
+            p.phone, p.website, p.rating, p.reviewCount, p.attributes""";
 
     private final Cluster cluster;
     private final SearchProperties properties;
@@ -103,7 +106,7 @@ public class PlaceSearchService {
 
         // No score on the key-intersect path: the search lives in a subquery, and there is
         // nothing in the outer statement for SEARCH_SCORE() to refer to.
-        String scoreExpression = criteria.hasText() && !keyIntersect
+        String scoreExpression = criteria.hasAnyText() && !keyIntersect
                 ? "SEARCH_SCORE(p." + TEXT_OUT + ")"
                 : "NULL";
         statement.append("SELECT ").append(PROJECTION)
@@ -196,14 +199,18 @@ public class PlaceSearchService {
         if (criteria.hasText()) {
             params.put("ftsText", textQuery(criteria));
         }
+        if (criteria.hasFieldQueries()) {
+            params.put("ftsFieldQueries", fieldQueriesQuery(criteria));
+        }
+        boolean hasAnyText = criteria.hasAnyText();
 
-        if (criteria.hasText() && criteria.hasGeo()) {
-            conditions.add("SEARCH(p, {\"conjuncts\":[$ftsText, %s]}, {\"index\": \"%s\", \"out\": \"%s\"})"
-                    .formatted(geoQuery(criteria), properties.combinedIndex(), TEXT_OUT));
+        if (hasAnyText && criteria.hasGeo()) {
+            conditions.add("SEARCH(p, {\"conjuncts\":[%s, %s]}, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(ftsTextArg(criteria), geoQuery(criteria), properties.combinedIndex(), TEXT_OUT));
             usedIndexes.add(properties.combinedIndex());
-        } else if (criteria.hasText()) {
-            conditions.add("SEARCH(p, $ftsText, {\"index\": \"%s\", \"out\": \"%s\"})"
-                    .formatted(properties.textIndex(), TEXT_OUT));
+        } else if (hasAnyText) {
+            conditions.add("SEARCH(p, %s, {\"index\": \"%s\", \"out\": \"%s\"})"
+                    .formatted(ftsTextArg(criteria), properties.textIndex(), TEXT_OUT));
             usedIndexes.add(properties.textIndex());
         } else if (criteria.hasGeo()) {
             conditions.add("SEARCH(p, %s, {\"index\": \"%s\", \"out\": \"%s\"})"
@@ -213,16 +220,69 @@ public class PlaceSearchService {
     }
 
     /**
+     * The N1QL argument for whichever of {@code $ftsText} / {@code $ftsFieldQueries} are
+     * bound - both, wrapped in their own conjuncts, when a GET-style {@code q} and a
+     * POST-style field-scoped search are both present; otherwise whichever one is.
+     */
+    private static String ftsTextArg(SearchCriteria criteria) {
+        if (criteria.hasText() && criteria.hasFieldQueries()) {
+            return "{\"conjuncts\":[$ftsText, $ftsFieldQueries]}";
+        }
+        return criteria.hasFieldQueries() ? "$ftsFieldQueries" : "$ftsText";
+    }
+
+    /**
+     * Every field the index puts in {@code _all} today, named explicitly. A dynamically
+     * detected field (attributes.*, added for the field-scoped POST search below) cannot
+     * opt out of {@code include_in_all}: Couchbase FTS/bleve has no such knob for a
+     * {@code "dynamic": true} sub-mapping - a dynamically detected text field always
+     * defaults to include_in_all=true (verified against bleve's field-mapping source and
+     * the FTS docs; see docs/n1ql-fts-queries.md). Searching this fixed list instead of
+     * the implicit {@code _all} default is what keeps plain {@code q} from matching inside
+     * attributes, structurally, regardless of what the mapping does under the hood.
+     */
+    private static final List<String> TEXT_SEARCH_FIELDS = List.of(
+            "name", "category", "description", "tags",
+            "address.street", "address.city", "address.region", "address.country", "address.postalCode",
+            "reviews.author", "reviews.comment");
+
+    /**
      * The text query is always a bound parameter - including inside the inlined conjunction
      * of the combined-index path and inside the subquery of the key-intersect path. It is
      * arbitrary user input and must never reach the statement text. The planner does not
      * need to see it: alone in a statement there is nothing else to choose, and next to the
      * geo conjunct the geo half is enough (verified: {@code IndexFtsSearch} either way).
+     * <p>
+     * A disjunction over {@link #TEXT_SEARCH_FIELDS}, not a single unfielded match against
+     * {@code _all}. This changes {@code matchAll=true} semantics: "and" now means all query
+     * terms present <em>within one field</em>, not scattered across the old {@code _all}
+     * bag - stricter, but the only way to guarantee attributes.* is excluded (see
+     * {@link #TEXT_SEARCH_FIELDS}).
      */
     private static JsonObject textQuery(SearchCriteria criteria) {
-        return JsonObject.create()
-                .put("match", criteria.q())
-                .put("operator", criteria.matchAll() ? "and" : "or");
+        JsonArray disjuncts = JsonArray.create();
+        for (String field : TEXT_SEARCH_FIELDS) {
+            disjuncts.add(JsonObject.create()
+                    .put("match", criteria.q())
+                    .put("field", field)
+                    .put("operator", criteria.matchAll() ? "and" : "or"));
+        }
+        return JsonObject.create().put("disjuncts", disjuncts);
+    }
+
+    /**
+     * One conjunct per requested field path, each pinning its own {@code field} - the
+     * per-field counterpart of {@link #textQuery}, used by the field-scoped POST search.
+     * Bound as a parameter for the same reason {@code $ftsText} is: it targets whichever
+     * FTS index is already selected (by the {@code USE INDEX} hint), unlike the geo query,
+     * which must be inlined so the planner can pick the index in the first place.
+     */
+    private static JsonObject fieldQueriesQuery(SearchCriteria criteria) {
+        JsonArray conjuncts = JsonArray.create();
+        for (SearchCriteria.FieldQuery fq : criteria.fieldQueries()) {
+            conjuncts.add(JsonObject.create().put("match", fq.query()).put("field", fq.field()));
+        }
+        return JsonObject.create().put("conjuncts", conjuncts);
     }
 
     /**
@@ -343,7 +403,7 @@ public class PlaceSearchService {
      * a pure category/rating query is left alone so it can use the GSI.
      */
     private String indexHint(SearchCriteria criteria, List<String> ftsIndexes) {
-        if (!criteria.hasText() || ftsIndexes.isEmpty()) {
+        if (!criteria.hasAnyText() || ftsIndexes.isEmpty()) {
             return "";
         }
         return ftsIndexes.stream()
@@ -352,9 +412,9 @@ public class PlaceSearchService {
     }
 
     private String orderBy(SearchCriteria criteria) {
-        // Sorting by score only means anything when a text search actually ran.
+        // Sorting by score only means anything when an FTS search actually ran.
         SearchCriteria.SortBy sort = criteria.sort();
-        if (sort == SearchCriteria.SortBy.SCORE && !criteria.hasText()) {
+        if (sort == SearchCriteria.SortBy.SCORE && !criteria.hasAnyText()) {
             sort = SearchCriteria.SortBy.RATING;
         }
         return switch (sort) {
@@ -376,6 +436,7 @@ public class PlaceSearchService {
                 row.getString("website"),
                 toDouble(row, "rating"),
                 toInteger(row, "reviewCount"),
+                row.getObject("attributes") == null ? null : row.getObject("attributes").toMap(),
                 toDouble(row, "score"));
     }
 

@@ -1,5 +1,6 @@
 package zoli.couchbaseftsdemo.search;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -7,6 +8,8 @@ import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -18,6 +21,18 @@ public class PlaceSearchController {
 
     /** Distance units accepted by Couchbase FTS geo queries. */
     private static final Pattern DISTANCE = Pattern.compile("\\d+(\\.\\d+)?(mm|cm|in|yd|ft|km|mi|m)");
+
+    /**
+     * Dot-separated field paths, e.g. {@code attributes.amenities.wifi} or
+     * {@code description}. This is a UX check, not a security boundary: both the field
+     * path and the query text end up as values inside a JsonObject bound as a single N1QL
+     * parameter (never concatenated into statement text or FTS-query JSON text), so there
+     * is nothing here for either to inject into - unlike SearchProperties' identifiers,
+     * which really are interpolated into statement text. There is deliberately no
+     * allowlist: any mapped text field, existing or under attributes.*, is meant to be
+     * queryable this way.
+     */
+    private static final Pattern FIELD_PATH = Pattern.compile("[A-Za-z][A-Za-z0-9]*(\\.[A-Za-z][A-Za-z0-9]*)*");
 
     private final PlaceSearchService searchService;
     private final SearchProperties properties;
@@ -59,6 +74,59 @@ public class PlaceSearchController {
         if (lat != null && !DISTANCE.matcher(distance).matches()) {
             throw badRequest("distance must be a number followed by mm, cm, in, yd, ft, m, km or mi (e.g. 10km)");
         }
+
+        ValidatedScalars scalars = validateScalars(minRating, maxRating, sort, limit, offset);
+
+        return searchService.search(new SearchCriteria(q, matchAll, List.of(), category, minRating, maxRating,
+                lat, lon, distance, scalars.sort(), scalars.limit(), offset, explain));
+    }
+
+    /**
+     * Field-scoped search: several independent {field, query} pairs, each matched against
+     * its own exact FTS field path and ANDed together - the way to search inside
+     * {@code attributes.*} (never reachable through plain {@code q} on the GET endpoint,
+     * see PlaceSearchService.TEXT_SEARCH_FIELDS), or to pin any other text field
+     * explicitly. No geo support in this endpoint: every field query already targets its
+     * own field, so there is no need for the GET endpoint's text+geo combination, and
+     * adding it would require generalising the key-intersect path for no confirmed need.
+     */
+    @PostMapping("/search")
+    public SearchResponse searchByFields(@RequestBody FieldSearchRequest request) {
+        if (request.fieldQueries() == null || request.fieldQueries().isEmpty()) {
+            throw badRequest("fieldQueries must contain at least one entry");
+        }
+        List<SearchCriteria.FieldQuery> fieldQueries = request.fieldQueries().stream()
+                .map(fq -> {
+                    if (fq.field() == null || !FIELD_PATH.matcher(fq.field()).matches()) {
+                        throw badRequest("invalid field path: " + fq.field());
+                    }
+                    if (fq.query() == null || fq.query().isBlank()) {
+                        throw badRequest("query must not be blank for field " + fq.field());
+                    }
+                    return new SearchCriteria.FieldQuery(fq.field(), fq.query());
+                })
+                .toList();
+
+        Double minRating = request.minRating();
+        Double maxRating = request.maxRating();
+        String sort = request.sort() == null ? "score" : request.sort();
+        int offset = request.offset() == null ? 0 : request.offset();
+        boolean explain = request.explain() != null && request.explain();
+        ValidatedScalars scalars = validateScalars(minRating, maxRating, sort, request.limit(), offset);
+
+        return searchService.search(new SearchCriteria(null, false, fieldQueries, request.category(),
+                minRating, maxRating, null, null, "10km", scalars.sort(), scalars.limit(), offset, explain));
+    }
+
+    @GetMapping("/{id}")
+    public Map<String, Object> byId(@PathVariable String id) {
+        return searchService.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No place with id " + id));
+    }
+
+    /** category/rating/sort/limit/offset validation shared by both search endpoints. */
+    private ValidatedScalars validateScalars(Double minRating, Double maxRating, String sort,
+            Integer limit, int offset) {
         if (minRating != null && maxRating != null && minRating > maxRating) {
             throw badRequest("minRating must not be greater than maxRating");
         }
@@ -79,14 +147,10 @@ public class PlaceSearchController {
         }
         effectiveLimit = Math.min(effectiveLimit, properties.maxLimit());
 
-        return searchService.search(new SearchCriteria(q, matchAll, category, minRating, maxRating,
-                lat, lon, distance, sortBy, effectiveLimit, offset, explain));
+        return new ValidatedScalars(sortBy, effectiveLimit);
     }
 
-    @GetMapping("/{id}")
-    public Map<String, Object> byId(@PathVariable String id) {
-        return searchService.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No place with id " + id));
+    private record ValidatedScalars(SearchCriteria.SortBy sort, int limit) {
     }
 
     private static ResponseStatusException badRequest(String message) {
